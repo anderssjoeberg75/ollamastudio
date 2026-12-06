@@ -5789,7 +5789,7 @@ async function startHarnessRun() {
   const pentestAllowAny = ptAny ? ptAny.checked : false;
   const pentestAuthorizedBy = ptBy ? ptBy.value.trim() : '';
 
-  if ((pentestOnly || pentestAllowAny) && !pentestAuthorized) {
+  if ((pentestOnly || pentestTargets) && !pentestAuthorized) {
     toast('Pentest requires the authorization checkbox.', 'error');
     return;
   }
