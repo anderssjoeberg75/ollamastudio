@@ -19,9 +19,13 @@ Thumbs.db
 .codex/
 .claude/
 
-# Lokal inställningsdatabas (innehåller ev. hemligheter, t.ex. Mem0-nyckel)
+# Lokal inställningsdatabas och genererade hemligheter
 *.db
 ollama_studio.db
+.env
+.ollama_studio_token
+studio/.ollama_studio_token
+.vulnerability-harness/
 
 # graphify local output
 graphify-out/

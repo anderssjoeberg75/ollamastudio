@@ -28,6 +28,9 @@ RestartSec=3
 Environment=OLLAMA_STUDIO_HOST=127.0.0.1
 Environment=OLLAMA_STUDIO_PORT=8080
 Environment=OLLAMA_URL=http://localhost:11434
+# OmniRoute AI-gateway (valfri, standardport 20128):
+# Environment=OLLAMA_STUDIO_OMNIROUTE=1
+# Environment=OMNIROUTE_URL=http://localhost:20128/v1
 # Sätter du HOST=0.0.0.0 utan token genereras en token automatiskt och skrivs i loggen.
 # Kör du en Ollama-instans per GPU (se ollama-gpu@.service, eller ollama-gpu1-tuned.service)?
 # Lista dem här som "label,url,gpu ; label,url,gpu". Etiketten är fri text och
