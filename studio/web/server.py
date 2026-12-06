@@ -557,6 +557,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             pentest_mode = str(data.get("pentest_mode") or "").strip().lower()
             pentest_only = data.get("pentest_only", False)
             pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
+            pentest_allow_any = data.get("pentest_allow_any", False)
+            pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
             from studio.harness import start_vulnerability_harness
             run_id = start_vulnerability_harness(
                 project=proj or "local-workspace",
@@ -571,7 +573,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 pentest_authorized_by=pentest_authorized_by,
                 pentest_targets=pentest_targets or None,
                 pentest_mode=pentest_mode or None,
-                pentest_only=pentest_only
+                pentest_only=pentest_only,
+                pentest_allow_any=pentest_allow_any
             )
             return self._send_json({"ok": True, "run_id": run_id})
 

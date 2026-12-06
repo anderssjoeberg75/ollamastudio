@@ -155,7 +155,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
                  apply_all_skills=None, pentest_authorized=False, pentest_authorized_by="",
-                 pentest_targets=None, pentest_mode=None, pentest_only=False):
+                 pentest_targets=None, pentest_mode=None, pentest_only=False,
+                 pentest_allow_any=False):
         super().__init__(daemon=True)
         self.run_id = run_id
         self.project = project
@@ -169,6 +170,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.pentest_targets = pentest_targets
         self.pentest_mode = str(pentest_mode or "").strip().lower() or None
         self.pentest_only = bool(pentest_only)
+        self.pentest_allow_any = bool(pentest_allow_any)
         self.pentest_summary = {"authorized": False, "reason": "not run"}
         self.log_lines = []
         self.status = "running"
@@ -439,7 +441,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
         if not self.pentest_authorized or not (self.pentest_targets or configured):
             reason = ("not authorized" if not self.pentest_authorized
-                      else "no configured target")
+                      else "no target")
             self.pentest_summary = {"authorized": False, "reason": reason}
             self._log(f"External pentest: skipped ({reason}).")
             return
@@ -451,7 +453,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
         try:
             targets = resolve_pentest_targets(
                 self.pentest_targets, configured,
-                self.pentest_authorized, self.pentest_authorized_by)
+                self.pentest_authorized, self.pentest_authorized_by,
+                allow_any=self.pentest_allow_any)
         except PentestScopeError as exc:
             self.pentest_summary = {"authorized": False, "reason": str(exc)}
             self._log(f"External pentest refused: {exc}")
@@ -466,6 +469,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
             "authorized_by": self.pentest_authorized_by,
             "mode": mode,
             "targets": hosts,
+            "allow_any": self.pentest_allow_any,
             "findings": 0,
         }
 
@@ -953,6 +957,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 lines.append("## External Pentest Scope")
                 lines.append(f"- **Authorized by**: {pentest.get('authorized_by')}")
                 lines.append(f"- **Mode**: `{pentest.get('mode')}`")
+                if pentest.get("allow_any"):
+                    lines.append("- **Scope**: any target (explicit test mode, allowlist bypassed)")
                 lines.append("- **Targets**: " + ", ".join(
                     f"`{t}`" for t in (pentest.get("targets") or [])))
                 lines.append(f"- **Findings**: {pentest.get('findings', 0)}\n")
@@ -1213,7 +1219,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
 def start_vulnerability_harness(project, profile="standard", target_dir=None, create_issues=False,
                                 use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
                                 pentest_authorized=False, pentest_authorized_by="",
-                                pentest_targets=None, pentest_mode=None, pentest_only=False):
+                                pentest_targets=None, pentest_mode=None, pentest_only=False,
+                                pentest_allow_any=False):
     init_harness_db()
     run_id = "vh-" + uuid.uuid4().hex[:8]
     from .skills import load_catalog
@@ -1240,7 +1247,8 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
         pentest_authorized_by=pentest_authorized_by,
         pentest_targets=pentest_targets,
         pentest_mode=pentest_mode,
-        pentest_only=pentest_only
+        pentest_only=pentest_only,
+        pentest_allow_any=pentest_allow_any
     )
     with _runner_lock:
         _active_runners[run_id] = runner

@@ -5780,15 +5780,21 @@ async function startHarnessRun() {
   const ptMode = document.getElementById('harnessPentestMode');
   const ptAuth = document.getElementById('harnessPentestAuthorized');
   const ptOnly = document.getElementById('harnessPentestOnly');
+  const ptAny = document.getElementById('harnessPentestAllowAny');
   const ptBy = document.getElementById('harnessPentestAuthorizedBy');
   const pentestAuthorized = ptAuth ? ptAuth.checked : false;
   const pentestTargets = ptTargets ? ptTargets.value.trim() : '';
   const pentestMode = ptMode ? ptMode.value : 'safe';
   const pentestOnly = ptOnly ? ptOnly.checked : false;
+  const pentestAllowAny = ptAny ? ptAny.checked : false;
   const pentestAuthorizedBy = ptBy ? ptBy.value.trim() : '';
 
-  if (pentestOnly && !pentestAuthorized) {
+  if ((pentestOnly || pentestAllowAny) && !pentestAuthorized) {
     toast('Pentest requires the authorization checkbox.', 'error');
+    return;
+  }
+  if (pentestAllowAny && !pentestTargets) {
+    toast('"Allow any target" requires at least one target URL.', 'error');
     return;
   }
   if (pentestAuthorized && !pentestAuthorizedBy) {
@@ -5817,7 +5823,8 @@ async function startHarnessRun() {
         pentest_authorized_by: pentestAuthorizedBy,
         pentest_targets: pentestTargets,
         pentest_mode: pentestMode,
-        pentest_only: pentestOnly
+        pentest_only: pentestOnly,
+        pentest_allow_any: pentestAllowAny
       })
     });
     const res = await r.json();
