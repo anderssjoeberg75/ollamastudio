@@ -4,17 +4,24 @@
 - Inbyggd MCP-server för extern styrning
 """
 import json
+import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+from studio import config
 from studio.codex.protocol import (
-    parse_tool_call, recover_garbled_tool_args, strip_think_tags
+    parse_tool_call,
+    recover_garbled_tool_args,
+    strip_think_tags,
 )
 from studio.codex.sandbox import (
-    docker_available, run_in_sandbox, sandbox_image, sandbox_info
+    run_in_sandbox,
+    sandbox_image,
+    sandbox_info,
 )
 from studio.config import settings_set
-from studio.mcp.server import process_mcp_request, MCP_TOOLS
+from studio.mcp.server import handle_tool_call, process_mcp_request
 
 
 class TestAgentorIntegration(unittest.TestCase):
@@ -91,6 +98,68 @@ class TestAgentorIntegration(unittest.TestCase):
         self.assertIn("-w", cmd_args)
         self.assertIn("/workspace", cmd_args)
         self.assertEqual(mock_subp.call_args[1].get("stdin"), unittest.mock.ANY)
+
+    @patch("studio.codex.sandbox.docker_available", return_value=True)
+    @patch("subprocess.run")
+    def test_sandbox_refuses_to_mount_cwd_outside_allowed_root(self, mock_subp, mock_docker):
+        """Issue #119: cwd från anroparen får inte montera en godtycklig värdkatalog."""
+        with tempfile.TemporaryDirectory() as allowed, tempfile.TemporaryDirectory() as outside:
+            ok, msg = run_in_sandbox(["ls"], cwd=outside, allowed_root=allowed)
+        self.assertFalse(ok)
+        self.assertIn("utanf", msg.lower())
+        mock_subp.assert_not_called()
+
+    @patch("studio.codex.sandbox.docker_available", return_value=True)
+    @patch("subprocess.run")
+    def test_sandbox_accepts_cwd_inside_allowed_root(self, mock_subp, mock_docker):
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout, proc.stderr = "ok", ""
+        mock_subp.return_value = proc
+        with tempfile.TemporaryDirectory() as allowed:
+            ok, msg = run_in_sandbox(["ls"], cwd=allowed, allowed_root=allowed)
+        self.assertTrue(ok)
+        self.assertIn("ok", msg)
+
+    @patch("studio.codex.sandbox.docker_available", return_value=True)
+    @patch("subprocess.run")
+    def test_sandbox_command_tokens_are_not_docker_flags(self, mock_subp, mock_docker):
+        """Issue #118: tokens hamnar efter image och tolkas som containerkommandon."""
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.stdout, proc.stderr = "", ""
+        mock_subp.return_value = proc
+        with tempfile.TemporaryDirectory() as allowed:
+            run_in_sandbox(["--privileged", "ls"], cwd=allowed, allowed_root=allowed)
+        cmd = mock_subp.call_args[0][0]
+        self.assertGreater(cmd.index("--privileged"), cmd.index(sandbox_image()))
+
+    def test_mcp_run_command_stays_on_allowlist(self):
+        """Issue #114: MCP får aldrig köra via force=True eller en shell."""
+        with tempfile.TemporaryDirectory() as ws:
+            old_db = config.DB_PATH
+            config.DB_PATH = os.path.join(ws, "mcp_test.db")
+            try:
+                config.db_init()
+                settings_set({"code_workspace": ws, "code_enabled": True,
+                              "code_run_enabled": True})
+                out = handle_tool_call("codex_run_command", {"cmd": "pytest; rm -rf /"})
+            finally:
+                config.DB_PATH = old_db
+        self.assertIn("not allowed", out.lower())
+
+    def test_mcp_read_file_rejects_workspace_traversal(self):
+        """Issue #115: MCP-filverktygen går genom samma path-jail som Codex."""
+        with tempfile.TemporaryDirectory() as ws:
+            old_db = config.DB_PATH
+            config.DB_PATH = os.path.join(ws, "mcp_test.db")
+            try:
+                config.db_init()
+                settings_set({"code_workspace": ws, "code_enabled": True})
+                with self.assertRaises(ValueError):
+                    handle_tool_call("codex_read_file", {"path": "../../../../etc/passwd"})
+            finally:
+                config.DB_PATH = old_db
 
     def test_mcp_initialize(self):
         req = json.dumps({

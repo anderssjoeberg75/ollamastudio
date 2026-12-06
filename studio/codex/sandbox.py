@@ -69,16 +69,35 @@ def sandbox_info():
     }
 
 
-def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000):
+def _inside(path, root):
+    """Är path samma som, eller under, root? (båda redan realpath:ade)"""
+    return path == root or path.startswith(root + os.sep)
+
+
+def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_root=None):
     """Kör kommandot inuti en Docker-container med cwd monterat till /workspace.
 
-    Returnerar (ok, text).
+    `allowed_root` begränsar vilken värdkatalog som får monteras (Issue #119).
+    Anroparen skickar in arbetsytans rot; utan den är funktionen bara avsedd för
+    interna anrop med känd cwd. Returnerar (ok, text).
     """
+    if not isinstance(toks, (list, tuple)) or not toks:
+        return False, "Inget kommando angavs"
+    if not all(isinstance(t, str) and "\x00" not in t for t in toks):
+        return False, "Kommandot innehåller ogiltiga tecken"
+
+    abs_cwd = os.path.realpath(cwd)
+    if not os.path.isdir(abs_cwd):
+        return False, "Arbetskatalogen finns inte: %s" % cwd
+    if allowed_root:
+        root = os.path.realpath(allowed_root)
+        if not _inside(abs_cwd, root):
+            return False, "Arbetskatalogen ligger utanför tillåten rot"
+
     if not docker_available():
         return False, "Docker sandbox är aktiverad men Docker daemon hittades inte eller är inte igång."
 
     img = sandbox_image()
-    abs_cwd = os.path.abspath(cwd)
 
     # Bygg docker run anrop
     # -i: interaktiv ström (utan tty), stdin=DEVNULL stänger den

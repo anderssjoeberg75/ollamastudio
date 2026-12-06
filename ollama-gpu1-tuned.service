@@ -51,9 +51,11 @@ Environment=OLLAMA_NUM_PARALLEL=1
 # Håll modellen laddad i VRAM i 30 minuter efter anrop (eliminerar omladdningstid)
 Environment=OLLAMA_KEEP_ALIVE=30m
 
-# Bind-adress och port. 0.0.0.0 lyssnar på alla nätverksgränssnitt så att
-# instansen kan nås över nätverket. Begränsa med brandvägg vid behov.
-Environment=OLLAMA_HOST=0.0.0.0:11436
+# Bind-adress och port. Standard är bara denna dator. Behöver instansen nås
+# över nätverket sätter du OLLAMA_HOST i /etc/ollama-gpu.env (t.ex. till
+# 0.0.0.0:11436) och begränsar med brandvägg/reverse proxy.
+EnvironmentFile=-/etc/ollama-gpu.env
+Environment=OLLAMA_HOST=127.0.0.1:11436
 User=ollama
 Group=ollama
 ExecStart=/bin/sh -c 'exec ollama serve'

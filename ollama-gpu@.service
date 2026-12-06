@@ -26,13 +26,19 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+# Överskrid bind-adress/origins utan att redigera uniten:
+#   sudo install -m 600 /dev/null /etc/ollama-gpu.env
+#   echo 'OLLAMA_BIND=<adress>' | sudo tee -a /etc/ollama-gpu.env
+# Exponera bara bakom brandvägg/reverse proxy med autentisering.
+EnvironmentFile=-/etc/ollama-gpu.env
 # Lås instansen till en enda GPU (NVIDIA). %i = instansnamnet = GPU-index.
 Environment=CUDA_VISIBLE_DEVICES=%i
 # Alla instanser delar samma modell-lager på disken (så du slipper ladda ner två gånger).
 # Använder den vanliga Ollama-tjänstens katalog. Kör din Ollama som root i stället?
 # Byt då till:  Environment=OLLAMA_MODELS=/root/.ollama/models  och ta bort User/Group nedan.
 Environment=OLLAMA_MODELS=/usr/share/ollama/.ollama/models
-Environment="OLLAMA_ORIGINS=*"
+# Endast Studio-UI:t (samma maskin) behöver CORS. Öppna inte för "*".
+Environment="OLLAMA_ORIGINS=http://127.0.0.1:8080,http://localhost:8080"
 
 # --- Generella optimeringar för byte mellan olika modeller ---
 # Max 1 aktiv modell per instans: avlastar automatiskt föregående modell vid byte
@@ -45,8 +51,9 @@ Environment=OLLAMA_KEEP_ALIVE=15m
 
 User=ollama
 Group=ollama
-# Bind-adress. 0.0.0.0 lyssnar på alla nätverkskort så att instanserna kan nås från nätverket.
-Environment=OLLAMA_BIND=0.0.0.0
+# Bind-adress. Standard är bara denna dator. Sätt OLLAMA_BIND i
+# /etc/ollama-gpu.env (t.ex. till 0.0.0.0) om instanserna måste nås från nätverket.
+Environment=OLLAMA_BIND=127.0.0.1
 # Lyssnar på OLLAMA_BIND:(11434 + GPU-index).
 ExecStart=/bin/sh -c 'OLLAMA_HOST=${OLLAMA_BIND}:$((11434 + %i)) exec ollama serve'
 Restart=on-failure

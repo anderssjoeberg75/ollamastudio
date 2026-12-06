@@ -137,7 +137,7 @@ def run_command(cmd, force=False):
     from .sandbox import run_in_sandbox, sandbox_enabled
     if sandbox_enabled():
         return run_in_sandbox(toks, cwd=root, timeout=code_run_timeout(), env=env,
-                              output_cap=CODE_RUN_OUTPUT_CAP)
+                              output_cap=CODE_RUN_OUTPUT_CAP, allowed_root=root)
 
     try:
         p = subprocess.run(toks, cwd=root, capture_output=True, text=True,
