@@ -5793,10 +5793,6 @@ async function startHarnessRun() {
     toast('Pentest requires the authorization checkbox.', 'error');
     return;
   }
-  if (pentestAllowAny && !pentestTargets) {
-    toast('"Allow any target" requires at least one target URL.', 'error');
-    return;
-  }
   if (pentestAuthorized && !pentestAuthorizedBy) {
     toast('Fill in "Authorized by" before starting a pentest.', 'error');
     return;

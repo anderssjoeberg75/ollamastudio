@@ -433,10 +433,10 @@ counter.
 
 The harness can also pentest a server you own. The target is never taken from the prompt: it must be configured as
 the project's production server under **Settings → Security** (or the global security target). Each run additionally
-requires the **authorization** checkbox and a non-empty **Authorized by**. An optional target override must resolve
-to a host already on that allowlist, unless **Allow any target** is enabled (explicit test mode). That mode still
-requires authorization and `Authorized by`, and metadata/link-local hosts, embedded credentials and non-HTTP schemes
-stay blocked.
+requires the **authorization** checkbox and a non-empty **Authorized by**. Any URL can be scanned: **Allow any URL**
+is on by default, so a target override does not have to be on the allowlist (uncheck it to restrict to the configured
+servers). Either way, metadata/link-local hosts, embedded credentials and non-HTTP schemes stay blocked, and a
+pentest-only run needs no code workspace.
 
 - **Tools**: `nmap` (top ports + version detection), `nuclei` (CVE/misconfiguration templates) and `nikto`, when
   installed. Nothing is installed automatically.
@@ -449,7 +449,7 @@ stay blocked.
 - **Pentest only**: skip the code audit and run just the server scan.
 
 API: `pentest_authorized`, `pentest_authorized_by`, `pentest_targets`, `pentest_mode` (`safe|full`), `pentest_only`,
-`pentest_allow_any` (testing only; bypasses the allowlist but not the hard target blocks).
+`pentest_allow_any` (default `true`; bypasses the allowlist but not the hard target blocks).
 
 ### SecuritySkills playbooks
 

@@ -248,13 +248,21 @@ class VulnerabilityHarnessRunner(threading.Thread):
             finally:
                 conn.close()
 
+    def _pentest_workspace(self):
+        """Katalog för rapportartefakter. Pentest kräver ingen kodarbetsyta."""
+        from ..config import code_workspace_root
+        root = self.target_dir or code_workspace_root()
+        if not root:
+            root = os.path.join(
+                tempfile.gettempdir(), "vulnerability-harness", self.run_id)
+        return root
+
     def run(self):
         self.start_time = time.time()
         self._log(f"Starting Cloudflare Vulnerability Harness for project {self.project} (Profile: {self.profile})...")
         try:
             if self.pentest_only:
-                from ..config import code_workspace_root
-                target_path = self.target_dir or code_workspace_root()
+                target_path = self._pentest_workspace()
                 self._log("Pentest-only mode: skipping code audit.")
                 self.stage = "external_pentest"
                 self.progress = 50
@@ -281,6 +289,17 @@ class VulnerabilityHarnessRunner(threading.Thread):
             if not target_path:
                 from ..config import code_workspace_root
                 target_path = code_workspace_root()
+
+            if (not target_path or not os.path.exists(target_path)) and (
+                    self.pentest_authorized and self.pentest_targets):
+                # Ingen kod vald: kör den auktoriserade pentesten i stället för att felanmäla.
+                self._log("No code workspace available — running the authorized pentest only.")
+                target_path = self._pentest_workspace()
+                self.stage = "external_pentest"
+                self.progress = 50
+                self._run_pentest_phase()
+                self._finalize_reporting(target_path)
+                return
 
             if not target_path or not os.path.exists(target_path):
                 self.status = "error"
