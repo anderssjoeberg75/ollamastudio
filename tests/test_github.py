@@ -138,6 +138,78 @@ class ListReposTests(_SettingsTestCase):
             gh.github_list_repos()
         self.assertEqual(uo.call_count, 1)
 
+    def test_requests_all_visibilities_including_private(self):
+        with mock.patch.object(gh.urllib.request, "urlopen",
+                               return_value=_http_response([{"full_name": "o/priv", "private": True}])) as uo:
+            items, err = gh.github_list_repos()
+        self.assertIsNone(err)
+        self.assertEqual(items[0]["slug"], "o/priv")
+        self.assertTrue(items[0]["private"])
+        req = uo.call_args[0][0]
+        self.assertIn("visibility=all", req.full_url)
+
+    def test_token_change_invalidates_repo_cache(self):
+        responses = [
+            _http_response([{"full_name": "o/pub", "private": False}]),
+            _http_response([{"full_name": "o/pub", "private": False},
+                            {"full_name": "o/priv", "private": True}]),
+        ]
+        with mock.patch.object(gh.urllib.request, "urlopen", side_effect=responses) as uo:
+            first, _ = gh.github_list_repos()
+            config.settings_set({"github_token": "gho_fullscopetoken999"})
+            second, _ = gh.github_list_repos()
+        self.assertEqual([i["slug"] for i in first], ["o/pub"])
+        self.assertEqual([i["slug"] for i in second], ["o/pub", "o/priv"])
+        self.assertEqual(uo.call_count, 2)
+
+    def test_force_refresh_bypasses_repo_cache(self):
+        responses = [
+            _http_response([{"full_name": "o/a"}]),
+            _http_response([{"full_name": "o/a"}, {"full_name": "o/b"}]),
+        ]
+        with mock.patch.object(gh.urllib.request, "urlopen", side_effect=responses) as uo:
+            gh.github_list_repos()
+            second, _ = gh.github_list_repos(force=True)
+        self.assertEqual([i["slug"] for i in second], ["o/a", "o/b"])
+        self.assertEqual(uo.call_count, 2)
+
+    def test_web_route_passes_refresh_flag_to_github_list_repos(self):
+        import http.client
+        from http.server import HTTPServer
+        import threading
+        import studio.web.server as srv
+
+        httpd = HTTPServer(("127.0.0.1", 0), srv.Handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with (mock.patch.object(srv, "github_list_repos", return_value=([{"slug": "o/priv", "private": True}], None)) as glr,
+                  mock.patch.object(srv, "TOKEN", ""),
+                  mock.patch("studio.web.base.TOKEN", "")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/github/repos?refresh=1")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+            glr.assert_called_once_with(force=True)
+            self.assertEqual(body["repos"][0]["slug"], "o/priv")
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_paginates_across_next_link_header(self):
+        # Paginering via Link: <url>; rel="next" hämtar även sida 2 (>100 repon).
+        resp1 = _http_response([{"full_name": "o/r1", "private": False}])
+        resp1.headers = {"Link": '<https://api.github.com/user/repos?page=2>; rel="next"'}
+        resp2 = _http_response([{"full_name": "o/r2", "private": True}])
+        resp2.headers = {}
+        with mock.patch.object(gh.urllib.request, "urlopen", side_effect=[resp1, resp2]) as uo:
+            items, err = gh.github_list_repos(limit=200)
+        self.assertIsNone(err)
+        self.assertEqual([i["slug"] for i in items], ["o/r1", "o/r2"])
+        self.assertEqual(uo.call_count, 2)
+
     def test_auth_error_hints_about_scope(self):
         with mock.patch.object(gh.urllib.request, "urlopen", side_effect=_http_error(401)):
             items, err = gh.github_list_repos()
@@ -341,7 +413,7 @@ class RmtreeForceTests(unittest.TestCase):
 
             with mock.patch.object(gh.shutil, "rmtree", side_effect=rmtree):
                 self.assertIsNone(gh._rmtree_force(path))
-            self.assertEqual(modes[1], 0o700)
+            self.assertEqual(modes[1], 0o666 if os.name == "nt" else 0o700)
             self.assertFalse(os.path.exists(path))
 
     def test_returns_error_when_retry_also_fails(self):

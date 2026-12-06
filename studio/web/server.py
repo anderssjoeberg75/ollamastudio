@@ -251,10 +251,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             if path in ("/api/github/repos", "/api/gitlab/repos"):
                 if not code_toggle_on():
                     return self._send_json({"repos": [], "error": "Codex är av"}, 400)
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                force = q.get("refresh", ["0"])[0].strip().lower() in ("1", "true", "yes")
                 if path == "/api/gitlab/repos":
                     items, err = gitlab_list_repos()
                 else:
-                    items, err = github_list_repos()
+                    items, err = github_list_repos(force=force)
                 return self._send_json({"repos": items, "error": err,
                                         "dir": code_repos_root() or "",
                                         "local": local_repos(),

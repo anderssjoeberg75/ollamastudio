@@ -2332,6 +2332,9 @@ async function saveSettings(){
     const d = await r.json();
     if(!d.ok) throw new Error(d.error||'unknown error');
     toast('Settings saved');
+    repoList = [];
+    ghViewRepos = [];
+    const secSel = document.getElementById('stSecProjSelect'); if(secSel) secSel._loaded = false;
     try{ const cr = await fetch('/api/config', {headers: headers(false)}); if(cr.ok) cfg = await cr.json(); }catch(e){}
     populateBackends();
     const wsRow=document.getElementById('csWebsearchRow'); if(wsRow) wsRow.style.display = cfg.websearch?'flex':'none';
@@ -3299,7 +3302,8 @@ async function loadRepos(force){
   if(!sel) return;
   if(repoList.length && !force){ renderRepos(); return; }
   sel.innerHTML = '<option value="">Loading your '+(repoProvider==='gitlab'?'GitLab':'GitHub')+' repos…</option>';
-  const endpoint = (repoProvider === 'gitlab') ? '/api/gitlab/repos' : '/api/github/repos';
+  const baseEp = (repoProvider === 'gitlab') ? '/api/gitlab/repos' : '/api/github/repos';
+  const endpoint = force ? (baseEp + '?refresh=1') : baseEp;
   try{
     const r = await api(endpoint, {headers: headers(false)});
     const d = await r.json();
@@ -4259,7 +4263,7 @@ async function loadGitHubView(force = false){
   }
   sel.innerHTML = '<option value="">Loading GitHub repositories…</option>';
   try {
-    const r = await api('/api/github/repos');
+    const r = await api(force ? '/api/github/repos?refresh=1' : '/api/github/repos');
     const d = await r.json();
     ghViewRepos = d.repos || [];
     ghViewLocal = d.local || [];

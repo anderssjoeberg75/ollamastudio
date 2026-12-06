@@ -24,6 +24,15 @@ def _llm_response(text, total_tokens=0):
     return resp
 
 
+def _symlink_or_skip(case, src, dst):
+    try:
+        os.symlink(src, dst)
+    except OSError as e:
+        if getattr(e, "winerror", None) == 1314:
+            case.skipTest("Windows symlink privilege (WinError 1314) not enabled")
+        raise
+
+
 class SafeRepoPathTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -54,7 +63,7 @@ class SafeRepoPathTests(unittest.TestCase):
         self.assertIsNone(fixer._safe_repo_path(self.root, "pkg\\..\\..\\secret.txt"))
 
     def test_rejects_symlink_to_outside(self):
-        os.symlink(os.path.join(self.tmp.name, "secret.txt"), os.path.join(self.root, "link.txt"))
+        _symlink_or_skip(self, os.path.join(self.tmp.name, "secret.txt"), os.path.join(self.root, "link.txt"))
         self.assertIsNone(fixer._safe_repo_path(self.root, "link.txt"))
 
     def test_rejects_file_under_symlinked_directory_pointing_outside(self):
@@ -62,7 +71,7 @@ class SafeRepoPathTests(unittest.TestCase):
         os.makedirs(outside)
         with open(os.path.join(outside, "x.py"), "w") as fh:
             fh.write("y = 2\n")
-        os.symlink(outside, os.path.join(self.root, "escape"))
+        _symlink_or_skip(self, outside, os.path.join(self.root, "escape"))
         self.assertIsNone(fixer._safe_repo_path(self.root, "escape/x.py"))
 
     def test_rejects_absolute_path_even_when_it_points_inside_repo(self):
@@ -72,7 +81,7 @@ class SafeRepoPathTests(unittest.TestCase):
         self.assertIsNone(fixer._safe_repo_path(self.root, "pkg/../pkg/app.py"))
 
     def test_rejects_symlink_even_when_target_is_inside_repo(self):
-        os.symlink(os.path.join(self.root, "pkg", "app.py"), os.path.join(self.root, "alias.py"))
+        _symlink_or_skip(self, os.path.join(self.root, "pkg", "app.py"), os.path.join(self.root, "alias.py"))
         self.assertIsNone(fixer._safe_repo_path(self.root, "alias.py"))
 
     def test_rejects_missing_file(self):
@@ -230,7 +239,7 @@ class IssueFixerRunTests(_DbTestCase):
         outside = os.path.join(self.tmp.name, "victim.py")
         with open(outside, "w") as fh:
             fh.write("orört = True\n")
-        os.symlink(outside, os.path.join(self.repo_dir, "evil.py"))
+        _symlink_or_skip(self, outside, os.path.join(self.repo_dir, "evil.py"))
         self._run(body="Fel i `evil.py`")
         with open(outside) as fh:
             self.assertEqual(fh.read(), "orört = True\n")

@@ -31,7 +31,8 @@ GITHUB_API = "https://api.github.com"
 # --------------------------------------------------------------------------
 GITHUB_API = "https://api.github.com"
 _SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
-_repos_cache = {"at": 0, "items": []}
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="next"')
+_repos_cache = {"at": 0, "items": [], "token": ""}
 _repos_lock = threading.Lock()
 
 
@@ -91,45 +92,57 @@ def repo_dir_name(slug, host="github.com"):
     return f"{safe}__{h}"
 
 
-def github_list_repos(limit=100, ttl=120):
-    """Repon användaren har tillgång till, nyast uppdaterade först.
+def github_list_repos(limit=200, ttl=120, force=False):
+    """Repon användaren har tillgång till (publika + privata), nyast uppdaterade först.
 
-    Returnerar (lista, felmeddelande). Kort cache – listan används i en
-    rullmeny som kan öppnas ofta.
+    Returnerar (lista, felmeddelande). Kort cache per token – listan används i
+    en rullmeny som kan öppnas ofta.
     """
     token = setting_str("github_token")
     if not token:
         return [], "Ingen GitHub-token angiven (⚙ Inställningar)"
     with _repos_lock:
-        if _repos_cache["items"] and (time.time() - _repos_cache["at"]) < ttl:
+        if (not force and _repos_cache.get("token") == token
+                and _repos_cache["items"] and (time.time() - _repos_cache["at"]) < ttl):
             return _repos_cache["items"], None
-    url = (GITHUB_API + "/user/repos?per_page=%d&sort=pushed&affiliation="
-           "owner,collaborator,organization_member" % max(1, min(100, limit)))
-    req = urllib.request.Request(url, headers={
-        "Authorization": "Bearer " + token,
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "OllamaStudio"})
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as e:
-        detail = "kontrollera att token har rättigheten repo" if e.code in (401, 403) else ""
-        return [], "GitHub svarade %d%s" % (e.code, (" – " + detail) if detail else "")
-    except Exception as e:
-        return [], "Kunde inte nå GitHub: %s" % e
+    cap = max(1, int(limit))
+    per_page = max(1, min(100, cap))
+    next_url = (GITHUB_API + "/user/repos?per_page=%d&visibility=all&sort=pushed&affiliation="
+                "owner,collaborator,organization_member" % per_page)
     items = []
-    for r in data if isinstance(data, list) else []:
-        if not isinstance(r, dict) or not r.get("full_name"):
-            continue
-        items.append({
-            "slug": r["full_name"],
-            "private": bool(r.get("private")),
-            "branch": r.get("default_branch") or "main",
-            "desc": (r.get("description") or "")[:120],
-            "pushed": r.get("pushed_at") or "",
-        })
+    while next_url and len(items) < cap:
+        req = urllib.request.Request(next_url, headers={
+            "Authorization": "Bearer " + token,
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "OllamaStudio"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                hdrs = getattr(resp, "headers", None) or {}
+                link_hdr = hdrs.get("Link") or hdrs.get("link") or ""
+        except urllib.error.HTTPError as e:
+            detail = "kontrollera att token har rättigheten repo" if e.code in (401, 403) else ""
+            return [], "GitHub svarade %d%s" % (e.code, (" – " + detail) if detail else "")
+        except Exception as e:
+            return [], "Kunde inte nå GitHub: %s" % e
+        for r in data if isinstance(data, list) else []:
+            if not isinstance(r, dict) or not r.get("full_name"):
+                continue
+            items.append({
+                "slug": r["full_name"],
+                "private": bool(r.get("private")),
+                "branch": r.get("default_branch") or "main",
+                "desc": (r.get("description") or "")[:120],
+                "pushed": r.get("pushed_at") or "",
+            })
+            if len(items) >= cap:
+                break
+        m = _NEXT_LINK_RE.search(link_hdr if isinstance(link_hdr, str) else "")
+        cand = m.group(1) if m else ""
+        next_url = cand if cand.startswith(GITHUB_API + "/") else ""
     with _repos_lock:
-        _repos_cache.update({"at": time.time(), "items": items})
+        _repos_cache.update({"at": time.time(), "items": items, "token": token})
     return items, None
 
 
