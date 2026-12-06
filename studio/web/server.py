@@ -546,6 +546,17 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             use_skills = use_skills if isinstance(use_skills, bool) else str(use_skills).lower() not in ("0", "false", "no", "off")
             raw_skills = data.get("skills") or []
             extra_skills = [str(x).strip() for x in raw_skills if isinstance(x, str) and x.strip()] if isinstance(raw_skills, list) else []
+            raw_pentest_targets = data.get("pentest_targets")
+            if isinstance(raw_pentest_targets, list):
+                pentest_targets = [str(x).strip() for x in raw_pentest_targets if str(x).strip()]
+            else:
+                pentest_targets = str(raw_pentest_targets or "").strip()
+            pentest_authorized = data.get("pentest_authorized", False)
+            pentest_authorized = pentest_authorized if isinstance(pentest_authorized, bool) else str(pentest_authorized).lower() in ("1", "true", "yes", "on")
+            pentest_authorized_by = str(data.get("pentest_authorized_by") or "").strip()
+            pentest_mode = str(data.get("pentest_mode") or "").strip().lower()
+            pentest_only = data.get("pentest_only", False)
+            pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
             from studio.harness import start_vulnerability_harness
             run_id = start_vulnerability_harness(
                 project=proj or "local-workspace",
@@ -555,7 +566,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 send_email=send_email,
                 email_to=email_to,
                 use_skills=use_skills,
-                extra_skills=extra_skills
+                extra_skills=extra_skills,
+                pentest_authorized=pentest_authorized,
+                pentest_authorized_by=pentest_authorized_by,
+                pentest_targets=pentest_targets or None,
+                pentest_mode=pentest_mode or None,
+                pentest_only=pentest_only
             )
             return self._send_json({"ok": True, "run_id": run_id})
 

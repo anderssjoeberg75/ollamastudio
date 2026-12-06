@@ -553,6 +553,43 @@
               </div>
             </div>
 
+            <!-- External Pentest (authorized servers only) -->
+            <div style="background:var(--bg-sunken);border:1px solid var(--border);border-radius:8px;padding:12px;margin-bottom:14px">
+              <div style="font-weight:600;font-size:13px;margin-bottom:6px;display:flex;align-items:center;gap:6px">
+                <i class="ph ph-crosshair"></i> <span>External Pentest (servers)</span>
+              </div>
+              <p style="margin:0 0 8px;color:var(--fg-muted);font-size:11.5px">
+                Runs nmap, nuclei and nikto against servers you have explicitly authorized. Targets must already be configured as the project's production server under Settings &rarr; Security; an empty field uses that configured server.
+              </p>
+              <div style="display:grid;grid-template-columns:2fr 1fr;gap:10px;margin-bottom:8px" class="harness-grid">
+                <div>
+                  <label style="font-size:12px;color:var(--fg-muted);display:block;margin-bottom:4px">Target override (must be inside the configured allowlist)</label>
+                  <input id="harnessPentestTargets" type="text" placeholder="e.g. example.com (optional)" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:13px">
+                </div>
+                <div>
+                  <label style="font-size:12px;color:var(--fg-muted);display:block;margin-bottom:4px">Test mode</label>
+                  <select id="harnessPentestMode" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:13px">
+                    <option value="safe" selected>Safe (non-destructive)</option>
+                    <option value="full">Full (default scripts / intrusive templates)</option>
+                  </select>
+                </div>
+              </div>
+              <div style="display:flex;flex-direction:column;gap:6px">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer">
+                  <input type="checkbox" id="harnessPentestAuthorized">
+                  <span>I confirm I own these servers or have <b>written authorization</b> to test them.</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer">
+                  <input type="checkbox" id="harnessPentestOnly">
+                  <span>Pentest only (skip code audit)</span>
+                </label>
+                <div>
+                  <label style="font-size:12px;color:var(--fg-muted);display:block;margin-bottom:4px">Authorized by</label>
+                  <input id="harnessPentestAuthorizedBy" type="text" placeholder="name / ticket reference" style="width:100%;max-width:320px;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:13px">
+                </div>
+              </div>
+            </div>
+
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
               <div style="display:flex;flex-direction:column;gap:6px">
                 <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer">
@@ -586,12 +623,13 @@
             </div>
 
             <!-- Stages Flow -->
-            <div style="display:grid;grid-template-columns:repeat(5, 1fr);gap:6px;margin-bottom:14px;font-size:11.5px;text-align:center">
+            <div style="display:grid;grid-template-columns:repeat(6, 1fr);gap:6px;margin-bottom:14px;font-size:11.5px;text-align:center">
               <div class="card" id="stepRecon" style="padding:8px 4px;background:var(--bg-sunken)">1. Recon</div>
               <div class="card" id="stepLedger" style="padding:8px 4px;background:var(--bg-sunken)">2. Ledger</div>
               <div class="card" id="stepVDH" style="padding:8px 4px;background:var(--bg-sunken)">3. VDH Hunting</div>
               <div class="card" id="stepVVS" style="padding:8px 4px;background:var(--bg-sunken)">4. VVS Validation</div>
-              <div class="card" id="stepReport" style="padding:8px 4px;background:var(--bg-sunken)">5. Report</div>
+              <div class="card" id="stepPentest" style="padding:8px 4px;background:var(--bg-sunken)">5. Pentest</div>
+              <div class="card" id="stepReport" style="padding:8px 4px;background:var(--bg-sunken)">6. Report</div>
             </div>
 
             <!-- Stats Counter -->

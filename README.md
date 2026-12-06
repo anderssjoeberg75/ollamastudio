@@ -421,12 +421,32 @@ The **Vuln Harness** view runs a code audit inspired by Cloudflare's and AWS's s
 | 2. **Coverage ledger** | Assigns each file an attack class and a priority: auth and session, injection, data access, configuration and secrets, container, CI/CD, IaC, dependencies. Scanner hits come first. |
 | 3–4. **VDH hunting** | The hunter model (`auto/best-coding`) traces source-to-sink taint flow, guided by SecuritySkills playbooks, and emits structured candidates with CWE, framework controls, PoC and fix. |
 | 5. **VVS validation** | The validator model (`auto/best-reasoning`) scores each candidate: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. |
+| 5b. **External pentest** | If explicitly authorized, runs installed `nmap`, `nuclei` and `nikto` against the project's configured production server. Targets must be on the operator-configured allowlist; `safe` mode excludes intrusive templates and scripts. |
 | 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON. Can open GitHub issues for confirmed findings. |
 
 **Profiles**: *Quick* covers 8 units, *Standard* 18, and *Deep* 35 including general logic files, with larger skill
 budgets. The target can be the active workspace or any GitHub or GitLab repository, which is cloned automatically.
 The live card shows the stage, counters, applied skills and the log. Tokens are added to the "Saved vs Anthropic"
 counter.
+
+### External pentest (authorized servers only)
+
+The harness can also pentest a server you own. The target is never taken from the prompt: it must be configured as
+the project's production server under **Settings → Security** (or the global security target). Each run additionally
+requires the **authorization** checkbox and a non-empty **Authorized by**. An optional target override must resolve
+to a host already on that allowlist.
+
+- **Tools**: `nmap` (top ports + version detection), `nuclei` (CVE/misconfiguration templates) and `nikto`, when
+  installed. Nothing is installed automatically.
+- **Safe mode** (default) uses `--version-light` and excludes the `intrusive,dos,fuzz` nuclei tags. **Full mode**
+  enables nmap default scripts and intrusive nuclei templates.
+- **Blocked targets**: metadata/link-local hosts (`169.254.169.254`, `metadata.google.internal`), URLs with embedded
+  credentials and non-HTTP schemes are always rejected.
+- **Auditability**: commands are argv lists (no shell) and are written to the run log. Findings appear in
+  `REPORT.md` and `findings.json` under "External Pentest Scope".
+- **Pentest only**: skip the code audit and run just the server scan.
+
+API: `pentest_authorized`, `pentest_authorized_by`, `pentest_targets`, `pentest_mode` (`safe|full`), `pentest_only`.
 
 ### SecuritySkills playbooks
 
@@ -525,7 +545,7 @@ API:
 
 ```text
 GET  /api/harness/skills                  → skill catalog
-POST /api/harness/start                   {project, profile, create_issues, use_skills, skills: [...]}
+POST /api/harness/start                   {project, profile, create_issues, use_skills, skills, pentest_authorized, pentest_authorized_by, pentest_targets, pentest_mode, pentest_only}
 GET  /api/harness/runs | /api/harness/run/<id>
 GET  /api/security/overview               → local security overview snapshot
 ```

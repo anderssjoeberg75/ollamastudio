@@ -5776,6 +5776,26 @@ async function startHarnessRun() {
   // Always apply all skills automatically without manual picking
   const extraSkills = [];
 
+  const ptTargets = document.getElementById('harnessPentestTargets');
+  const ptMode = document.getElementById('harnessPentestMode');
+  const ptAuth = document.getElementById('harnessPentestAuthorized');
+  const ptOnly = document.getElementById('harnessPentestOnly');
+  const ptBy = document.getElementById('harnessPentestAuthorizedBy');
+  const pentestAuthorized = ptAuth ? ptAuth.checked : false;
+  const pentestTargets = ptTargets ? ptTargets.value.trim() : '';
+  const pentestMode = ptMode ? ptMode.value : 'safe';
+  const pentestOnly = ptOnly ? ptOnly.checked : false;
+  const pentestAuthorizedBy = ptBy ? ptBy.value.trim() : '';
+
+  if (pentestOnly && !pentestAuthorized) {
+    toast('Pentest requires the authorization checkbox.', 'error');
+    return;
+  }
+  if (pentestAuthorized && !pentestAuthorizedBy) {
+    toast('Fill in "Authorized by" before starting a pentest.', 'error');
+    return;
+  }
+
   if (startBtn) {
     startBtn.disabled = true;
     startBtn.innerHTML = '<i class="ph ph-spinner ph-spin"></i> <span>Starting...</span>';
@@ -5792,7 +5812,12 @@ async function startHarnessRun() {
         send_email: sendEmail,
         email_to: "anders@andrix.se",
         use_skills: useSkills,
-        skills: extraSkills
+        skills: extraSkills,
+        pentest_authorized: pentestAuthorized,
+        pentest_authorized_by: pentestAuthorizedBy,
+        pentest_targets: pentestTargets,
+        pentest_mode: pentestMode,
+        pentest_only: pentestOnly
       })
     });
     const res = await r.json();
@@ -5829,16 +5854,21 @@ function showHarnessLiveCard(runId) {
 }
 
 function updateStageIndicators(stage) {
-  const stages = ['stepRecon', 'stepLedger', 'stepVDH', 'stepVVS', 'stepReport'];
+  const stages = ['stepRecon', 'stepLedger', 'stepVDH', 'stepVVS', 'stepPentest', 'stepReport'];
   stages.forEach(s => {
     const el = document.getElementById(s);
-    if (el) el.style.border = '1px solid var(--border)';
+    if (el) {
+      el.style.border = '1px solid var(--border)';
+      el.style.color = '';
+      el.style.fontWeight = '';
+    }
   });
   let activeId = null;
   if (stage === 'reconnaissance') activeId = 'stepRecon';
   else if (stage === 'coverage_ledger') activeId = 'stepLedger';
   else if (stage === 'vdh_hunting') activeId = 'stepVDH';
   else if (stage === 'vvs_validation') activeId = 'stepVVS';
+  else if (stage === 'external_pentest') activeId = 'stepPentest';
   else if (stage === 'reporting' || stage === 'done') activeId = 'stepReport';
 
   if (activeId) {
