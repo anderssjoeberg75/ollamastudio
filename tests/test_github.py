@@ -223,6 +223,43 @@ class ListReposTests(_SettingsTestCase):
         self.assertIn("Kunde inte nå GitHub", err)
 
 
+class ResolveRepoDirTests(_SettingsTestCase):
+    """Issue #139: repo_dir_name måste vara importerad i server.py."""
+
+    def test_uncloned_repo_returns_none_without_name_error(self):
+        import studio.web.server as srv
+        with (mock.patch.object(srv, "local_repos", return_value=[]),
+              mock.patch.object(srv, "code_repos_root", return_value=self.repos_root)):
+            self.assertIsNone(srv._resolve_repo_dir("octo/cat"))
+
+    def test_tree_route_reports_not_cloned_for_unknown_repo(self):
+        import http.client
+        from http.server import HTTPServer
+        import threading
+        import studio.web.server as srv
+
+        httpd = HTTPServer(("127.0.0.1", 0), srv.Handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with (mock.patch.object(srv, "local_repos", return_value=[]),
+                  mock.patch.object(srv, "code_repos_root", return_value=self.repos_root),
+                  mock.patch.object(srv, "code_toggle_on", return_value=True),
+                  mock.patch.object(srv, "TOKEN", ""),
+                  mock.patch("studio.web.base.TOKEN", "")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/github/tree?repo=octo/cat")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertFalse(body["cloned"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class FakeGit:
     """Ersätter gitops._git: spelar in anrop och svarar enligt en tabell."""
 
