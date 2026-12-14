@@ -160,7 +160,7 @@ SETTINGS_SPEC = {
     # kod helt utan nätverk.
     "code_sandbox_isolate_network": ("OLLAMA_STUDIO_CODE_SANDBOX_NO_NET", "0", "bool", False),
     # MCP-server för att styra Ollama Studio via Model Context Protocol
-    "mcp_enabled":          ("OLLAMA_STUDIO_MCP", "1", "bool", False),
+    "mcp_enabled":          ("OLLAMA_STUDIO_MCP", "0", "bool", False),
     # Stöd för llama-server (llama.cpp)
     "llama_url":            ("LLAMA_URL", "", "str", False),
     "backend_type":         ("OLLAMA_STUDIO_BACKEND_TYPE", "auto", "str", False),

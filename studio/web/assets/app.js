@@ -1933,6 +1933,7 @@ async function loadSettingsForm(){
   set('stGlUrl', s.gitlab_url || 'http://gitlab.andrix.se');
   set('stGlBase', s.gitlab_base || 'main');
   chk('stRunEnabled', s.code_run_enabled);
+  chk('stMcpEnabled', s.mcp_enabled);
   set('stRunAllow', s.code_run_allowlist);
   set('stRunTimeout', s.code_run_timeout);
   const cg = document.getElementById('stCodeGit');
@@ -2299,6 +2300,7 @@ function collectSettings(){
     gitlab_url: val('stGlUrl') || 'http://gitlab.andrix.se',
     gitlab_base: val('stGlBase'),
     code_run_enabled: on('stRunEnabled'),
+    mcp_enabled: on('stMcpEnabled'),
     code_run_allowlist: (document.getElementById('stRunAllow')||{}).value||'',
     code_run_timeout: val('stRunTimeout'),
     code_permission: val('stCodePerm'),

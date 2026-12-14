@@ -142,7 +142,7 @@ class TestAgentorIntegration(unittest.TestCase):
             try:
                 config.db_init()
                 settings_set({"code_workspace": ws, "code_enabled": True,
-                              "code_run_enabled": True})
+                              "code_run_enabled": True, "code_permission": "full"})
                 out = handle_tool_call("codex_run_command", {"cmd": "pytest; rm -rf /"})
             finally:
                 config.DB_PATH = old_db
@@ -161,7 +161,8 @@ class TestAgentorIntegration(unittest.TestCase):
             finally:
                 config.DB_PATH = old_db
 
-    def test_mcp_initialize(self):
+    @patch("studio.mcp.server.setting_bool", return_value=True)
+    def test_mcp_initialize(self, _enabled):
         req = json.dumps({
             "jsonrpc": "2.0",
             "id": 1,
@@ -174,7 +175,8 @@ class TestAgentorIntegration(unittest.TestCase):
         self.assertEqual(res["result"]["serverInfo"]["name"], "ollama-studio")
         self.assertIn("tools", res["result"]["capabilities"])
 
-    def test_mcp_tools_list(self):
+    @patch("studio.mcp.server.setting_bool", return_value=True)
+    def test_mcp_tools_list(self, _enabled):
         req = json.dumps({
             "jsonrpc": "2.0",
             "id": 2,
@@ -191,7 +193,8 @@ class TestAgentorIntegration(unittest.TestCase):
         self.assertIn("codex_run_command", tool_names)
         self.assertIn("gitlab_create_issue", tool_names)
 
-    def test_mcp_tool_call_workspace_info(self):
+    @patch("studio.mcp.server.setting_bool", return_value=True)
+    def test_mcp_tool_call_workspace_info(self, _enabled):
         req = json.dumps({
             "jsonrpc": "2.0",
             "id": 3,

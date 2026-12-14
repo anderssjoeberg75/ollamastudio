@@ -208,7 +208,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_GITLAB_URL` | `http://gitlab.andrix.se` | GitLab server, e.g. `https://gitlab.com`. |
 | `GITLAB_TOKEN` | *(empty)* | GitLab personal access token. |
 | `OLLAMA_STUDIO_GITLAB_BASE` | `main` | Base branch for merge requests. |
-| `OLLAMA_STUDIO_MCP` | `1` | Turns on the MCP endpoint (`/mcp`). |
+| `OLLAMA_STUDIO_MCP` | `0` | Set to `1` to enable the MCP endpoint (`/mcp`). |
 | `OLLAMA_STUDIO_SEC_TARGET`, `OLLAMA_STUDIO_SEC_TOKEN`, `OLLAMA_STUDIO_SEC_MODE` | —, —, `safe` | Target and mode for authorized security testing. |
 
 **Hugging Face & training**
@@ -602,7 +602,7 @@ accepts JSON-RPC. The tools are:
   `codex_git_status`
 - `gitlab_create_issue`
 
-Commands obey the same permissions and sandbox as Codex. Turn the endpoint off with `OLLAMA_STUDIO_MCP=0`.
+The endpoint is off by default. Enable it in settings or with `OLLAMA_STUDIO_MCP=1`. MCP file writes require `auto_edit` or `full` Codex permission; commands require `full` and remain subject to the command allowlist and sandbox.
 
 ---
 
