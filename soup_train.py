@@ -252,7 +252,7 @@ def validate(form):
     fmt = (form.get("format") or "auto").strip()
     if fmt not in DATA_FORMATS:
         errors.append("Okänt dataformat: %s" % fmt)
-    epochs = _num(form.get("epochs"), 3)
+    epochs = _num(3 if form.get("epochs") in (None, "") else form["epochs"], 0)
     if epochs <= 0 or epochs > 100:
         errors.append("Antal epoker måste vara mellan 1 och 100.")
 
@@ -267,7 +267,7 @@ def validate(form):
             raise ValueError
     except ValueError:
         errors.append('Inlärningstakten ska vara ett litet tal, t.ex. "2e-5".')
-    if _num(form.get("max_length"), 1024) < 64:
+    if _num(1024 if form.get("max_length") in (None, "") else form["max_length"], 0) < 64:
         errors.append("Kontextlängden är för kort (minst 64).")
     return errors
 
@@ -523,7 +523,7 @@ def summarize_failure(lines):
 def _num(value, default):
     try:
         return int(float(str(value).strip()))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
