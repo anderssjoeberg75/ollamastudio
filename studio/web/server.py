@@ -254,7 +254,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
                 force = q.get("refresh", ["0"])[0].strip().lower() in ("1", "true", "yes")
                 if path == "/api/gitlab/repos":
-                    items, err = gitlab_list_repos()
+                    items, err = gitlab_list_repos(force=force)
                 else:
                     items, err = github_list_repos(force=force)
                 return self._send_json({"repos": items, "error": err,
