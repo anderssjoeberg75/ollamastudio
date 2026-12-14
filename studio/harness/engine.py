@@ -388,7 +388,11 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
             # Bygg sammansatta exploateringskedjor via Chain Builder (Issue #92)
             from .chain_builder import build_exploit_chains
-            chains = build_exploit_chains(self.confirmed)
+            try:
+                chains = build_exploit_chains(self.confirmed)
+            except Exception as e:
+                self._log(f"Exploit chain construction failed: {e}")
+                chains = []
             if chains:
                 self._log(f"Exploit Chain Builder: Constructed {len(chains)} composite exploit chain(s) from confirmed primitives.")
                 for ch in chains:
@@ -819,87 +823,94 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 self._log(f"SecuritySkills validation guidance unavailable: {e}")
 
         for cand in candidates:
-            file_path = os.path.join(root_dir, cand.get("file", ""))
-            code_context = ""
-            if os.path.exists(file_path):
-                try:
-                    with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
-                        code_context = fh.read(6000)
-                except Exception:
-                    pass
-
-            prompt = (
-                f"Candidate Title: {cand.get('title')}\n"
-                f"File: {cand.get('file')} (Line: {cand.get('line')})\n"
-                f"Claimed Problem: {cand.get('problem')}\n"
-                f"Claimed Source-to-Sink Flow: {cand.get('source_to_sink', 'N/A')}\n"
-                f"Claimed Attack Vector: {cand.get('attack_vector')}\n"
-                f"Claimed Framework Controls: {', '.join(map(str, cand.get('framework_refs') or [])) or 'N/A'}"
-                f" (skills: {', '.join(cand.get('skills_applied') or []) or 'none'})\n\n"
-                f"Source code context:\n```\n{code_context}\n```\n\n"
-                "Calculate AWS formula scoring, craft a concrete PoC, and validate adversarially."
-            )
-
-            resp, tok = _llm_chat(prompt, system_prompt=system_prompt, model="auto/best-reasoning", timeout=50)
-            self.tokens_used += tok
-            parsed = self._extract_json(resp)
-            verdict = str(parsed.get("verdict", "")).lower() if isinstance(parsed, dict) else ""
-            raw_conf = parsed.get("calculated_confidence", 0) if isinstance(parsed, dict) else 0
             try:
-                conf_score = float(raw_conf)
-            except (ValueError, TypeError):
-                conf_score = 0.0
+                file_path = os.path.join(root_dir, cand.get("file", ""))
+                code_context = ""
+                if os.path.exists(file_path):
+                    try:
+                        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                            code_context = fh.read(6000)
+                    except Exception:
+                        pass
 
-            cand["vvs_validation"] = parsed if isinstance(parsed, dict) else {"verdict": "rejected", "reasoning": "Parse error in VVS"}
-            if isinstance(parsed, dict) and parsed.get("poc"):
-                cand["poc"] = parsed.get("poc")
-            if isinstance(parsed, dict) and isinstance(parsed.get("framework_refs"), list) and parsed["framework_refs"]:
-                cand["framework_refs"] = parsed["framework_refs"]
+                prompt = (
+                    f"Candidate Title: {cand.get('title')}\n"
+                    f"File: {cand.get('file')} (Line: {cand.get('line')})\n"
+                    f"Claimed Problem: {cand.get('problem')}\n"
+                    f"Claimed Source-to-Sink Flow: {cand.get('source_to_sink', 'N/A')}\n"
+                    f"Claimed Attack Vector: {cand.get('attack_vector')}\n"
+                    f"Claimed Framework Controls: {', '.join(map(str, cand.get('framework_refs') or [])) or 'N/A'}"
+                    f" (skills: {', '.join(cand.get('skills_applied') or []) or 'none'})\n\n"
+                    f"Source code context:\n```\n{code_context}\n```\n\n"
+                    "Calculate AWS formula scoring, craft a concrete PoC, and validate adversarially."
+                )
 
-            # Beräkna officiell CVSS v3.1 score och vektor deterministiskt
-            from .cvss_v31 import base_score, normalize_cwe
-            suggested_vec = parsed.get("cvss_vector") if isinstance(parsed, dict) else None
-            cvss_info = base_score(suggested_vec or "")
-            if not cvss_info:
-                # Default baseline baserad på severity om vektorn saknades eller var ogiltig
-                fallback_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N" if cand.get("severity") in ("high", "critical") else "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
-                cvss_info = base_score(fallback_vec) or {"vector": fallback_vec, "score": 7.5, "severity": "high"}
-            
-            cand["cvss"] = cvss_info
-            if cand.get("cwe"):
-                norm = normalize_cwe(cand.get("cwe"))
-                if norm:
-                    cand["cwe"] = f"{norm['id']} ({norm['name']})" if norm.get("name") else norm["id"]
+                resp, tok = _llm_chat(prompt, system_prompt=system_prompt, model="auto/best-reasoning", timeout=50)
+                self.tokens_used += tok
+                parsed = self._extract_json(resp)
+                verdict = str(parsed.get("verdict", "")).lower() if isinstance(parsed, dict) else ""
+                raw_conf = parsed.get("calculated_confidence", 0) if isinstance(parsed, dict) else 0
+                try:
+                    conf_score = float(raw_conf)
+                except (ValueError, TypeError):
+                    conf_score = 0.0
 
-            # Never-Submit Filter & 7-Question Validation Gate (Issue #91)
-            from .validation_gate import check_never_submit, evaluate_7question_gate
-            is_ns, ns_reason = check_never_submit(cand)
-            if is_ns:
-                verdict = "rejected"
-                conf_score = min(conf_score, 0.25)
-                cand["rejection_reason"] = f"Never-Submit Rule Triggered: {ns_reason}"
-                if isinstance(parsed, dict):
-                    parsed["verdict"] = "rejected"
-                    parsed["reasoning"] = cand["rejection_reason"]
+                cand["vvs_validation"] = parsed if isinstance(parsed, dict) else {"verdict": "rejected", "reasoning": "Parse error in VVS"}
+                if isinstance(parsed, dict) and parsed.get("poc"):
+                    cand["poc"] = parsed.get("poc")
+                if isinstance(parsed, dict) and isinstance(parsed.get("framework_refs"), list) and parsed["framework_refs"]:
+                    cand["framework_refs"] = parsed["framework_refs"]
 
-            gate_passed, gate_reason, gate_answers = evaluate_7question_gate(cand, code_context)
-            cand["gate_answers"] = gate_answers
-            if not gate_passed:
-                verdict = "rejected"
-                conf_score = min(conf_score, 0.35)
-                cand["rejection_reason"] = gate_reason
-                if isinstance(parsed, dict):
-                    parsed["verdict"] = "rejected"
-                    parsed["reasoning"] = gate_reason
+                # Beräkna officiell CVSS v3.1 score och vektor deterministiskt
+                from .cvss_v31 import base_score, normalize_cwe
+                suggested_vec = parsed.get("cvss_vector") if isinstance(parsed, dict) else None
+                cvss_info = base_score(suggested_vec or "")
+                if not cvss_info:
+                    # Default baseline baserad på severity om vektorn saknades eller var ogiltig
+                    fallback_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N" if cand.get("severity") in ("high", "critical") else "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
+                    cvss_info = base_score(fallback_vec) or {"vector": fallback_vec, "score": 7.5, "severity": "high"}
 
-            if verdict == "confirmed" and conf_score >= 0.70:
-                confirmed.append(cand)
-                self._log(f"✅ VVS CONFIRMED ({conf_score*100:.0f}% conf, CVSS {cvss_info['score']}): {cand.get('title')} ({cand.get('file')})")
-            else:
-                reason = cand.get("rejection_reason") or (parsed.get("reasoning", "False positive during validation") if isinstance(parsed, dict) else "Rejected")
-                cand["rejection_reason"] = reason
+                cand["cvss"] = cvss_info
+                if cand.get("cwe"):
+                    norm = normalize_cwe(cand.get("cwe"))
+                    if norm:
+                        cand["cwe"] = f"{norm['id']} ({norm['name']})" if norm.get("name") else norm["id"]
+
+                # Never-Submit Filter & 7-Question Validation Gate (Issue #91)
+                from .validation_gate import check_never_submit, evaluate_7question_gate
+                is_ns, ns_reason = check_never_submit(cand)
+                if is_ns:
+                    verdict = "rejected"
+                    conf_score = min(conf_score, 0.25)
+                    cand["rejection_reason"] = f"Never-Submit Rule Triggered: {ns_reason}"
+                    if isinstance(parsed, dict):
+                        parsed["verdict"] = "rejected"
+                        parsed["reasoning"] = cand["rejection_reason"]
+
+                gate_passed, gate_reason, gate_answers = evaluate_7question_gate(cand, code_context)
+                cand["gate_answers"] = gate_answers
+                if not gate_passed:
+                    verdict = "rejected"
+                    conf_score = min(conf_score, 0.35)
+                    cand["rejection_reason"] = gate_reason
+                    if isinstance(parsed, dict):
+                        parsed["verdict"] = "rejected"
+                        parsed["reasoning"] = gate_reason
+
+                if verdict == "confirmed" and conf_score >= 0.70:
+                    confirmed.append(cand)
+                    self._log(f"✅ VVS CONFIRMED ({conf_score*100:.0f}% conf, CVSS {cvss_info['score']}): {cand.get('title')} ({cand.get('file')})")
+                else:
+                    reason = cand.get("rejection_reason") or (parsed.get("reasoning", "False positive during validation") if isinstance(parsed, dict) else "Rejected")
+                    cand["rejection_reason"] = reason
+                    rejected.append(cand)
+                    self._log(f"❌ VVS REJECTED (False Positive / {conf_score*100:.0f}%): {cand.get('title')} — {reason[:75]}...")
+            except Exception as e:
+                self._log(f"Candidate validation failed: {e}")
+                if not isinstance(cand, dict):
+                    cand = {"candidate": str(cand)}
+                cand["rejection_reason"] = "Internal validation error"
                 rejected.append(cand)
-                self._log(f"❌ VVS REJECTED (False Positive / {conf_score*100:.0f}%): {cand.get('title')} — {reason[:75]}...")
 
         return confirmed, rejected
 
