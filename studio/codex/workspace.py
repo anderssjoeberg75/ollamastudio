@@ -207,7 +207,7 @@ def ws_write_file(rel, content, mode="overwrite"):
     existed = os.path.isfile(full)
     old = ""
     if existed:
-        with open(full, "r", encoding="utf-8", errors="replace") as f:
+        with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
             old = f.read()
 
     new_content = (old + content) if (is_append and existed) else content
@@ -217,7 +217,7 @@ def ws_write_file(rel, content, mode="overwrite"):
     parent = os.path.dirname(full)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(full, "w", encoding="utf-8") as f:
+    with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(new_content)
     rel_path = _ws_rel(full)
     undo_push(rel_path, old if existed else None)
@@ -239,7 +239,7 @@ def ws_edit_file(rel, old_text, new_text):
         raise ValueError("The file is too large to edit in one pass (>%d B)" % CODE_MAX_EDIT_BYTES)
     if not old_text:
         raise ValueError("old_text saknas – ange texten som ska bytas ut")
-    with open(full, "r", encoding="utf-8", errors="replace") as f:
+    with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
         cur = f.read()
 
     # Normalisera radbrytningar
@@ -326,7 +326,7 @@ def ws_edit_file_batch(rel, edits):
     _ws_guard_write(full)
     if not os.path.isfile(full):
         raise ValueError("No such file: " + rel)
-    with open(full, "r", encoding="utf-8", errors="replace") as f:
+    with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
         cur = f.read()
 
     modified, applied_count, errors = apply_batch(cur, edits)
@@ -406,7 +406,7 @@ def undo_file(rel):
             if os.path.isfile(full):
                 os.remove(full)
             return True, "Removed %s again (the file did not exist before)" % item["path"]
-        with open(full, "w", encoding="utf-8") as f:
+        with open(full, "w", encoding="utf-8", newline="") as f:
             f.write(item["before"])
         return True, "Restored %s to the content before the change" % item["path"]
     except Exception as e:
@@ -426,7 +426,7 @@ def ws_current(rel):
     try:
         full = ws_resolve(rel)
         if os.path.isfile(full):
-            with open(full, "r", encoding="utf-8", errors="replace") as f:
+            with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
                 return f.read()
     except Exception:
         _log.debug("ignored exception", exc_info=True)
