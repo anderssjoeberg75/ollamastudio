@@ -542,6 +542,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             email_to = str(data.get("email_to") or "anders@andrix.se").strip()
             raw_target = data.get("target_dir")
             target_dir = str(raw_target).strip() if raw_target is not None and not isinstance(raw_target, bool) else ""
+            if target_dir:
+                from studio.harness.engine import validate_target_dir
+                try:
+                    target_dir = validate_target_dir(target_dir)
+                except ValueError as exc:
+                    return self._send_json({"error": str(exc)}, 400)
             use_skills = data.get("use_skills", True)
             use_skills = use_skills if isinstance(use_skills, bool) else str(use_skills).lower() not in ("0", "false", "no", "off")
             raw_skills = data.get("skills") or []
