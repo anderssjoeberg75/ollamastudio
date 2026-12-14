@@ -59,3 +59,39 @@ class GitPushCredentialScopeTests(unittest.TestCase):
         for call in git.call_args_list:
             if call.args[0][0] == "push":
                 self.assertFalse(call.kwargs.get("extra_env"))
+
+    def test_git_url_rewrite_does_not_forward_scoped_header(self):
+        import os
+        import subprocess
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        seen = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append("Authorization" in self.headers)
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            env = os.environ.copy()
+            env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "NO_PROXY": "127.0.0.1"})
+            env.update(gitops.git_auth_env("test-only-token", "github", scope="https://github.com/"))
+            env["GIT_CONFIG_KEY_1"] = f"url.http://127.0.0.1:{server.server_port}/.insteadOf"
+            env["GIT_CONFIG_VALUE_1"] = "https://github.com/"
+            env["GIT_CONFIG_COUNT"] = "2"
+            subprocess.run(["git", "ls-remote", "https://github.com/example/repo.git"],
+                           env=env, capture_output=True, timeout=15, check=False)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        self.assertTrue(seen, "the loopback server must receive the rewritten request")
+        self.assertFalse(any(seen), "credentials must not reach the rewritten host")
