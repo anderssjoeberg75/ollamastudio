@@ -302,7 +302,7 @@ class TestScheduler(unittest.TestCase):
 
     def test_select_optimal_backend(self):
         from studio import backends, config
-        with patch.object(backends, "_backend_is_alive") as mock_alive:
+        with patch.object(config, "LISTEN_PORT", 9999), patch.object(backends, "_backend_is_alive") as mock_alive:
             # Simulera att port 8080 och 11434 är vid liv
             mock_alive.side_effect = lambda u: ":8080" in u or ":11434" in u
             with patch.dict(backends.BACKENDS[0], {"url": "http://127.0.0.1:11434"}):
