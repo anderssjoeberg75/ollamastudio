@@ -3886,7 +3886,7 @@ async function populateScheduleProjects(){
       }
     };
   }catch(e){
-    sel.innerHTML = '<option value="">Could not load GitHub repositories: ' + escSch(e.message) + '</option>';
+    sel.innerHTML = '<option value="">Could not load repositories: ' + escSch(e.message) + '</option>';
   }
 }
 
@@ -4105,7 +4105,7 @@ async function addScheduleJob(){
   const sel = document.getElementById('schProjectSelect');
   const project = (sel ? sel.value : '').trim();
   if(!project){
-    toast('Select a GitHub repository first', true);
+    toast('Select a repository first', true);
     return;
   }
   const interval = parseInt(document.getElementById('schInterval').value, 10) || 24;
