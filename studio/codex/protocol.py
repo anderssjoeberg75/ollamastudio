@@ -261,19 +261,24 @@ def parse_tool_call(text):
         rec_args = recover_garbled_tool_args(name, text[k:k + 400])
         if rec_args:
             return {"name": name, "args": rec_args}
-    # Sista chansen: ett rent JSON-objekt av typen {"tool": "...", "args": {...}}
-    i = text.find("{")
-    while i >= 0:
-        obj, nxt = _json_object_at(text, i)
-        if isinstance(obj, dict):
-            name = obj.get("tool") or obj.get("name") or obj.get("verktyg")
-            if name in AGENT_TOOL_NAMES:
-                args = obj.get("args") if isinstance(obj.get("args"), dict) else None
-                if args is None:
-                    args = {k: v for k, v in obj.items()
-                            if k not in ("tool", "name", "verktyg")}
-                return {"name": name, "args": args}
-        i = text.find("{", max(nxt, i + 1))
+    # Bare JSON is a tool call only when it is the complete response.
+    candidate = text.strip()
+    fence = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", candidate,
+                         flags=re.IGNORECASE | re.DOTALL)
+    if fence:
+        candidate = fence.group(1).strip()
+    try:
+        obj = json.loads(candidate)
+    except (TypeError, ValueError):
+        return None
+    if isinstance(obj, dict):
+        name = obj.get("tool")
+        if isinstance(name, str) and name in AGENT_TOOL_NAMES:
+            args = obj.get("args") if isinstance(obj.get("args"), dict) else None
+            if args is None:
+                args = {k: v for k, v in obj.items() if k != "tool"}
+            return {"name": name, "args": args}
+
     return None
 
 
