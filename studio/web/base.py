@@ -27,19 +27,6 @@ _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1"} | {
 if LISTEN_HOST not in ("0.0.0.0", "::", ""):
     _ALLOWED_HOSTS.add(LISTEN_HOST.lower())
 
-# Lägg automatiskt till maskinens eget hostname, fqdn och lokala domäner (.local)
-try:
-    _h_name = socket.gethostname().strip().lower()
-    if _h_name:
-        _ALLOWED_HOSTS.add(_h_name)
-        _ALLOWED_HOSTS.add(f"{_h_name}.local")
-        _ALLOWED_HOSTS.add(f"{_h_name}.home.arpa")
-        _ALLOWED_HOSTS.add(f"{_h_name}.lan")
-    _fqdn = socket.getfqdn().strip().lower()
-    if _fqdn:
-        _ALLOWED_HOSTS.add(_fqdn)
-except Exception:
-    pass
 
 
 def _host_name(value):
@@ -52,16 +39,26 @@ def _host_name(value):
 
 
 def _is_allowed_host(host_str):
-    name = _host_name(host_str)
-    # Tillåt alla värdnamn/domäner och IP-adresser
-    if "*" in _ALLOWED_HOSTS or not name or name in _ALLOWED_HOSTS:
+    """Allow configured hostnames and loopback addresses, not arbitrary DNS names."""
+    raw = (host_str or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit("//" + raw)
+        if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
+            return False
+        name = (parsed.hostname or "").lower()
+        _ = parsed.port  # Reject malformed or out-of-range ports.
+    except ValueError:
+        return False
+    if not name:
+        return False
+    if "*" in _ALLOWED_HOSTS or name in _ALLOWED_HOSTS:
         return True
     try:
-        ip = ipaddress.ip_address(name)
-        return True
+        return ipaddress.ip_address(name).is_loopback
     except ValueError:
-        # Om det är ett domännamn/värdnamn: tillåt
-        return True
+        return False
 
 
 class BaseHandler(BaseHTTPRequestHandler):
@@ -96,6 +93,9 @@ class BaseHandler(BaseHTTPRequestHandler):
 
     def _csrf_ok(self):
         """CSRF-skydd: verifierar att tillståndsförändrande POST-anrop inte kommer cross-site (Issue #14)."""
+        if not _is_allowed_host(self.headers.get("Host")):
+            return False
+
         if TOKEN and self._auth_ok():
             return True
 
