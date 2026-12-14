@@ -184,13 +184,13 @@ class TestWebSearchParsing(unittest.TestCase):
             with self.assertRaises(ValueError):
                 ws_mod._resolve_public_ip("rebind.example")
 
-    def test_fetch_opener_pins_only_without_proxy(self):
+    def test_fetch_opener_keeps_pinned_handlers_with_proxy(self):
         with patch("urllib.request.getproxies", return_value={}):
             types = [type(h).__name__ for h in ws_mod._build_fetch_opener("https").handlers]
             self.assertIn("_PinnedHTTPSHandler", types)
         with patch("urllib.request.getproxies", return_value={"https": "http://p:3128"}):
             types = [type(h).__name__ for h in ws_mod._build_fetch_opener("https").handlers]
-            self.assertNotIn("_PinnedHTTPSHandler", types)
+            self.assertIn("_PinnedHTTPSHandler", types)
 
     def test_extract_query(self):
         self.assertEqual(w.extract_search_query("SEARCH: population of Sweden 2025"),
