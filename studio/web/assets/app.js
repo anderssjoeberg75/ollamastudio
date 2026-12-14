@@ -2213,7 +2213,7 @@ async function saveProjectTarget(){
   const sel = document.getElementById('stSecProjSelect');
   const project = (sel ? sel.value : '').trim();
   if(!project){
-    toast('Select a GitHub repository first', true);
+    toast('Select a repository first', true);
     return;
   }
   const server = (document.getElementById('stSecProjServer').value || '').trim();
@@ -3834,19 +3834,26 @@ function closeScheduleModal(){
 async function populateScheduleProjects(){
   const sel = document.getElementById('schProjectSelect');
   if(!sel) return;
-  sel.innerHTML = '<option value="">Loading repositories from GitHub…</option>';
+  sel.innerHTML = '<option value="">Loading repositories…</option>';
   try{
-    const r = await api('/api/github/repos');
-    const d = await r.json();
-    const repos = d.repos || [];
-    if(!repos.length){
-      sel.innerHTML = '<option value="">No GitHub repositories found (verify GitHub token under ⚙ Settings)</option>';
-      return;
-    }
-    let html = '<option value="">-- Select GitHub repository --</option>';
-    for(const repo of repos){
-      const slug = repo.slug || repo.name;
-      html += `<option value="${escSch(slug)}">${escSch(slug)}</option>`;
+    const groups = await Promise.all(["github", "gitlab"].map(async provider => {
+      try {
+        const response = await api(`/api/${provider}/repos`, {headers: headers(false)});
+        const data = await response.json();
+        return {provider, repos: data.repos || []};
+      } catch (_) {
+        return {provider, repos: []};
+      }
+    }));
+    let html = '<option value="">-- Select repository --</option>';
+    for (const group of groups) {
+      if (!group.repos.length) continue;
+      html += `<optgroup label="${group.provider === 'github' ? 'GitHub' : 'GitLab'}">`;
+      for (const repo of group.repos) {
+        const slug = repo.slug || repo.name;
+        if (slug) html += `<option value="${escSch(slug)}" data-provider="${group.provider}">${escSch(slug)}</option>`;
+      }
+      html += '</optgroup>';
     }
     sel.innerHTML = html;
     sel.onchange = ()=>{
@@ -3859,7 +3866,8 @@ async function populateScheduleProjects(){
       if(tokEl) tokEl.value = '';
       if(secModeEl) secModeEl.value = pt.sec_mode || 'safe';
       if(window._lastScheduleJobs){
-        const existing = window._lastScheduleJobs.find(j => j.project === p);
+        const provider = sel.selectedOptions[0]?.dataset.provider;
+        const existing = window._lastScheduleJobs.find(j => j.project === p && j.provider === provider);
         if(existing){
           const intEl = document.getElementById('schInterval');
           const timeEl = document.getElementById('schTime');
@@ -4120,6 +4128,7 @@ async function addScheduleJob(){
       headers: headers(true),
       body: JSON.stringify({
         project: project,
+        provider: sel.selectedOptions[0]?.dataset.provider || "",
         interval_hours: interval,
         run_time: runTime,
         run_security: runSecurity,
