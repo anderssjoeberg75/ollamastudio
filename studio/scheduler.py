@@ -79,8 +79,11 @@ _scheduler_started = False
 _scheduler_lock = threading.Lock()
 
 
-def compute_next_run(interval_hours, run_time="", from_time=None):
+def compute_next_run(interval_hours, run_time="", from_time=None, anchor=None):
     """Beräknar unix-timestamp för nästa schemalagda körning.
+
+    Med `anchor` behålls intervallet från föregående schemalagda tid.
+    Missade intervall hoppas över och en framtida tid behålls vid manuell körning.
 
     Om `run_time` anges (t.ex. '02:00' eller '23:30'):
     - Beräknas nästa körning till det klockslaget.
@@ -91,6 +94,11 @@ def compute_next_run(interval_hours, run_time="", from_time=None):
     now = datetime.datetime.fromtimestamp(base_ts)
     run_time = (run_time or "").strip()
     interval = max(1, int(interval_hours or 24))
+    if anchor is not None and anchor > 0:
+        if anchor > base_ts:
+            return anchor
+        step = interval * 3600
+        return anchor + (int((base_ts - anchor) // step) + 1) * step
     if run_time:
         try:
             parts = run_time.split(":")
@@ -1028,7 +1036,7 @@ def _execute_job(job_id):
 
         interval = max(1, job.get("interval_hours", 24))
         run_time = job.get("run_time", "")
-        next_run = compute_next_run(interval, run_time, from_time=time.time())
+        next_run = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
 
         # Claim tidigt så att next_run flyttas fram även om fel inträffar (Issue #39)
         _update_job_status(job_id, status="Kör granskning…", next_run=next_run)
@@ -1052,7 +1060,7 @@ def _execute_job(job_id):
         finish_str = time.strftime("%Y-%m-%d %H:%M")
         interval = max(1, job.get("interval_hours", 24)) if isinstance(job, dict) else 24
         run_time = job.get("run_time", "") if isinstance(job, dict) else ""
-        next_run = compute_next_run(interval, run_time, from_time=time.time())
+        next_run = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
         _update_job_status(job_id, status="Oväntat fel: %s (%s)" % (e, finish_str), next_run=next_run)
     finally:
         with _running_lock:
