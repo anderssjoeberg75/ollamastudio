@@ -537,9 +537,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             proj = str(raw_proj).strip() if raw_proj is not None and not isinstance(raw_proj, bool) else ""
             raw_prof = data.get("profile")
             profile = str(raw_prof).strip() if raw_prof is not None else "standard"
-            create_issues = bool(data.get("create_issues", True))
-            send_email = bool(data.get("send_email", True))
-            email_to = str(data.get("email_to") or "anders@andrix.se").strip()
+            # Publicering och e-post är opt-in (Issue #130).
+            create_issues = data.get("create_issues", False) is True
+            send_email = data.get("send_email", False) is True
+            email_to = str(data.get("email_to") or setting_str("report_email") or "").strip()
             raw_target = data.get("target_dir")
             target_dir = str(raw_target).strip() if raw_target is not None and not isinstance(raw_target, bool) else ""
             if target_dir:
@@ -563,7 +564,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             pentest_mode = str(data.get("pentest_mode") or "").strip().lower()
             pentest_only = data.get("pentest_only", False)
             pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
-            pentest_allow_any = data.get("pentest_allow_any", True)
+            pentest_allow_any = data.get("pentest_allow_any", False)
             pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
             from studio.harness import start_vulnerability_harness
             run_id = start_vulnerability_harness(

@@ -173,7 +173,7 @@ def validate_target_dir(target):
 
 class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
-                 use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
+                 use_skills=True, extra_skills=None, send_email=False, email_to="",
                  apply_all_skills=None, pentest_authorized=False, pentest_authorized_by="",
                  pentest_targets=None, pentest_mode=None, pentest_only=False,
                  pentest_allow_any=False):
@@ -1038,7 +1038,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log(f"Could not save report files: {e}")
 
     def _send_report_email(self, root_dir):
-        recipient = (self.email_to or setting_str("report_email") or "anders@andrix.se").strip()
+        recipient = (self.email_to or setting_str("report_email") or "").strip()
         if not recipient:
             return
 
@@ -1047,7 +1047,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         smtp_user = setting_str("smtp_user") or os.environ.get("SMTP_USER", "")
         smtp_pass = setting_str("smtp_pass") or os.environ.get("SMTP_PASS", "")
         smtp_tls = setting_bool("smtp_tls") or (os.environ.get("SMTP_TLS", "").lower() in ("1", "true", "yes"))
-        smtp_from = setting_str("smtp_from") or os.environ.get("SMTP_FROM", "ollama-studio@andrix.se")
+        smtp_from = setting_str("smtp_from") or os.environ.get("SMTP_FROM", "ollama-studio@localhost")
 
         # Bygg rapport-sammanfattning
         confirmed_count = len(self.confirmed)
@@ -1232,9 +1232,25 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log("No GitHub token configured, skipping automatic issue creation.")
             return
 
-        from ..codex.github import github_create_issue
+        from ..codex.github import github_create_issue, github_list_issues
+        # Dubblettkontroll mot öppna issues och inom körningen (Issue #130).
+        try:
+            seen = {str(i.get("title") or "").strip().lower()
+                    for i in (github_list_issues(project_slug=self.project, state="open") or [])}
+        except Exception as e:
+            self._log(f"Could not list existing issues, skipping issue creation: {e}")
+            return
         for c in self.confirmed:
+            if c.get("pentest"):
+                # Fynd från extern skanning (portar, banners) beskriver produktionens
+                # attackyta och publiceras aldrig som issues – bara i rapporten.
+                continue
             title = c.get("title", "[SEC] Vulnerability")
+            key = str(title).strip().lower()
+            if key in seen:
+                self._log(f"Skipping duplicate issue: {title}")
+                continue
+            seen.add(key)
             conf = c.get("vvs_validation", {}).get("calculated_confidence", 0.9)
             poc = c.get("poc") or c.get("vvs_validation", {}).get("poc", "N/A")
             s2s = c.get("source_to_sink", "N/A")
@@ -1264,7 +1280,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
 
 def start_vulnerability_harness(project, profile="standard", target_dir=None, create_issues=False,
-                                use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
+                                use_skills=True, extra_skills=None, send_email=False, email_to="",
                                 pentest_authorized=False, pentest_authorized_by="",
                                 pentest_targets=None, pentest_mode=None, pentest_only=False,
                                 pentest_allow_any=False):

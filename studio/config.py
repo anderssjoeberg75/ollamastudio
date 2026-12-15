@@ -166,15 +166,17 @@ SETTINGS_SPEC = {
     "backend_type":         ("OLLAMA_STUDIO_BACKEND_TYPE", "auto", "str", False),
     "backend_autodiscover": ("OLLAMA_STUDIO_BACKEND_AUTODISCOVER", "0", "bool", False),
     # E-postavisering för säkerhetsrapporter och harness
-    "report_email":         ("OLLAMA_STUDIO_REPORT_EMAIL", "anders@andrix.se", "str", False),
+    "report_email":         ("OLLAMA_STUDIO_REPORT_EMAIL", "", "str", False),
     "smtp2go_api_key":      ("SMTP2GO_API_KEY", "", "str", True),
-    "smtp2go_sender":       ("SMTP2GO_SENDER", "Ollama Studio <ollama-studio@andrix.se>", "str", False),
+    "smtp2go_sender":       ("SMTP2GO_SENDER", "Ollama Studio <ollama-studio@localhost>", "str", False),
     "smtp_host":            ("OLLAMA_STUDIO_SMTP_HOST", "", "str", False),
     "smtp_port":            ("OLLAMA_STUDIO_SMTP_PORT", "25", "str", False),
     "smtp_user":            ("OLLAMA_STUDIO_SMTP_USER", "", "str", False),
     "smtp_pass":            ("OLLAMA_STUDIO_SMTP_PASS", "", "str", True),
     "smtp_tls":             ("OLLAMA_STUDIO_SMTP_TLS", "0", "bool", False),
-    "smtp_from":            ("OLLAMA_STUDIO_SMTP_FROM", "ollama-studio@andrix.se", "str", False),
+    "smtp_from":            ("OLLAMA_STUDIO_SMTP_FROM", "ollama-studio@localhost", "str", False),
+    # Pentest mot loopback och privata nät kräver ett uttryckligt val (Issue #129).
+    "pentest_allow_private": ("OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE", "0", "bool", False),
     # OmniRoute – AI-gateway med OpenAI-kompatibelt API (standardport 20128)
     "omniroute_enabled":    ("OLLAMA_STUDIO_OMNIROUTE", "0", "bool", False),
     "omniroute_url":        ("OMNIROUTE_URL", "http://localhost:20128/v1", "str", False),

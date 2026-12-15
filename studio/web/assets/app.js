@@ -5832,7 +5832,6 @@ async function startHarnessRun() {
         profile: profile,
         create_issues: createIssues,
         send_email: sendEmail,
-        email_to: "anders@andrix.se",
         use_skills: useSkills,
         skills: extraSkills,
         pentest_authorized: pentestAuthorized,
