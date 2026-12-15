@@ -627,7 +627,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
         if model.startswith("antigravity:") or model.startswith("gemini:") or model.startswith("claude:"):
             from .antigravity_bridge import AntigravityStream
             try:
-                stream = AntigravityStream(sent, model)
+                stream = AntigravityStream(sent, model, headless=True)
                 chunks = []
                 for line in stream:
                     try:
@@ -643,7 +643,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                     # Modellen har nått kvotgräns. Gör automatisk fallback till nästa tillgängliga modell
                     fallback_model = "antigravity:gemini-4-argon-medium" if "claude" in model else "antigravity:gemini-3.8-flash-medium"
                     try:
-                        stream = AntigravityStream(sent, fallback_model)
+                        stream = AntigravityStream(sent, fallback_model, headless=True)
                         fallback_chunks = []
                         for line in stream:
                             try:
@@ -819,10 +819,12 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
         labels = [str(l) for l in raw_labels] if isinstance(raw_labels, list) else [str(raw_labels)]
 
         full_text = f"{title}\n{desc}"
+        # Issue-text kan skrivas av vem som helst: välj aldrig en extern agent här (Issue #124).
         route_info = select_best_model_for_task(
             full_text,
             labels=labels,
-            installed_models=installed_local
+            installed_models=installed_local,
+            prefer_local=True,
         )
         chosen_model = route_info.get("model") if isinstance(route_info, dict) else route_info
         rec_agent = route_info.get("agent") if isinstance(route_info, dict) else ""
