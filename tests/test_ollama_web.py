@@ -906,6 +906,16 @@ class TestCodeAssistant(_DBTest):
         self.assertTrue(ok)
         self.assertIn("4", out)
 
+    def test_run_command_force_respects_disabled_switch(self):
+        # Issue #140: force får bara hoppa över allowlistan, aldrig över
+        # code_run_enabled. Annars kör full-läget kommandon trots att
+        # användaren stängt av kommandokörning i inställningarna.
+        w.settings_set({"code_run_enabled": False, "code_permission": "full"})
+        self.assertFalse(w.code_run_enabled())
+        ok, out = w.run_command('python -c "print(1)"', force=True)
+        self.assertFalse(ok)
+        self.assertIn("disabled", out)
+
 
 class TestCodexAgentLoop(_DBTest):
     """Hela Codex-körningen genom HTTP: verktyg, godkännanden och sammanfattning.
@@ -1050,6 +1060,18 @@ class TestCodexAgentLoop(_DBTest):
         # …och allt går att ångra igen.
         self.assertTrue(self._post("/api/agent/undo", {"path": "ny.py"})["ok"])
         self.assertFalse(os.path.exists(self._path("ny.py")))
+
+    def test_agent_run_rejected_when_command_execution_disabled_in_full_mode(self):
+        # Issue #140: /api/agent/run i full-läge får inte köra kommandon när
+        # code_run_enabled är av - 403 och run_command anropas inte.
+        w.settings_set({"code_run_enabled": False, "code_permission": "full"})
+        with patch("studio.web.server.run_command", return_value=(True, "exit 0")) as mock_run:
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self._post("/api/agent/run", {"cmd": "pytest"})
+            self.assertEqual(cm.exception.code, 403)
+            body = json.loads(cm.exception.read() or b"{}")
+            self.assertIn("Kommandokörning är avstängd", body.get("error", ""))
+            mock_run.assert_not_called()
 
     def test_auto_edit_writes_files_but_asks_about_commands(self):
         TestCodexAgentLoop.script = [

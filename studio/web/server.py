@@ -697,6 +697,9 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/agent/run":
             if not code_enabled():
                 return self._send_json({"ok": False, "error": "Kodassistenten är av"}, 400)
+            if not code_run_enabled():
+                return self._send_json(
+                    {"ok": False, "error": "Kommandokörning är avstängd i inställningarna"}, 403)
             # Kör användaren kommandot själv i rutan är det hen som godkänner det:
             # i "fria händer" hoppar vi över allowlisten, annars gäller listan.
             ok, out = run_command(data.get("cmd", ""), force=(code_mode() == "full"))
