@@ -12,7 +12,7 @@ from .commands import code_run_allowed, code_run_enabled, run_command
 from .analyze import analyze, find_symbol, project_brief
 from .context import cap_tool_result
 from .gitops import (git_commit_all, git_create_branch, git_diff_text,
-                     git_status_info)
+                     git_remote_info, git_status_info)
 from .github import github_create_issue
 from .gitlab import gitlab_create_issue
 from .skills import (get_agent, get_skill, get_workflow, list_agents,
@@ -640,7 +640,7 @@ def agent_tool_exec(name, args, ctx=None):
                 return "ERROR: title missing", {"summary": "fel: title saknas"}
 
             # Issue #24: Kontrollera remote info för rätt provider
-            rem_info = git_remote_info()
+            rem_info = git_remote_info() or {}
             prov = rem_info.get("provider")
             if prov not in ("github", "gitlab"):
                 return ("ERROR: could not determine git provider from remote (must be github.com or configured gitlab)",
