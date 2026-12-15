@@ -1,0 +1,69 @@
+"""Redigering av icke-UTF-8-filer får aldrig korrumpera dem, och Ångra ska återställa exakta byte (Issue #155)."""
+import os
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from studio.codex import workspace
+
+
+class NonUtf8EditTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        p = patch.object(workspace, "code_workspace_root", return_value=self.root)
+        p.start()
+        self.addCleanup(p.stop)
+        workspace.undo_clear()
+        self.addCleanup(workspace.undo_clear)
+
+    def _put(self, name, data):
+        path = os.path.join(self.root, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        return path
+
+    def _get(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_edit_latin1_refuses_and_keeps_bytes(self):
+        orig = b"# Malm\xf6\nX = 1\n"
+        p = self._put("l.py", orig)
+        with self.assertRaises(ValueError):
+            workspace.ws_edit_file("l.py", "X = 1", "X = 2")
+        self.assertEqual(self._get(p), orig)
+
+    def test_batch_edit_latin1_refuses(self):
+        orig = b"# Malm\xf6\nX = 1\n"
+        p = self._put("l.py", orig)
+        with self.assertRaises(ValueError):
+            workspace.ws_edit_file_batch("l.py", [{"old_text": "X = 1", "new_text": "X = 2"}])
+        self.assertEqual(self._get(p), orig)
+
+    def test_append_to_binary_refuses(self):
+        orig = b"\x89PNG\x00\xff\xfe"
+        p = self._put("i.png", orig)
+        with self.assertRaises(ValueError):
+            workspace.ws_write_file("i.png", "x", mode="append")
+        self.assertEqual(self._get(p), orig)
+
+    def test_overwrite_binary_then_undo_restores_exact_bytes(self):
+        orig = b"\x89PNG\x00\xff\xfe"
+        p = self._put("i.png", orig)
+        workspace.ws_write_file("i.png", "text now")
+        ok, _ = workspace.undo_file("i.png")
+        self.assertTrue(ok)
+        self.assertEqual(self._get(p), orig)
+
+    def test_undo_restores_crlf_bytes(self):
+        orig = "a\r\nb\r\n".encode()
+        p = self._put("c.txt", orig)
+        workspace.ws_edit_file("c.txt", "a", "z")
+        workspace.undo_file("c.txt")
+        self.assertEqual(self._get(p), orig)
+
+
+if __name__ == "__main__":
+    unittest.main()

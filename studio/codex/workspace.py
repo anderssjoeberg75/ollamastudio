@@ -203,6 +203,17 @@ def _closest_snippet(text, query, max_lines=6):
     return ""
 
 
+def _read_text_strict(full):
+    """Läs en fil som (rådata, UTF-8-text). Kastar ValueError för icke-UTF-8 – att
+    redigera den som text skulle tyst ersätta varje sådan byte med U+FFFD (Issue #155)."""
+    with open(full, "rb") as f:
+        raw = f.read()
+    try:
+        return raw, raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("The file is not UTF-8 text - refusing to edit it (it would be corrupted)")
+
+
 def ws_write_file(rel, content, mode="overwrite"):
     """Skriv en fil inom arbetsytan. Stödjer mode='overwrite' (standard) eller 'append'.
     Returnerar en diff. Det gamla innehållet läggs på ångra-stacken så en skrivning alltid
@@ -214,9 +225,15 @@ def ws_write_file(rel, content, mode="overwrite"):
     is_append = str(mode or "").strip().lower() == "append"
     existed = os.path.isfile(full)
     old = ""
+    old_raw = None
     if existed:
-        with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
-            old = f.read()
+        if is_append:
+            old_raw, old = _read_text_strict(full)
+        else:
+            # Ren överskrivning: avkodningen behövs bara för diffen; ångra sparar rådata.
+            with open(full, "rb") as f:
+                old_raw = f.read()
+            old = old_raw.decode("utf-8", errors="replace")
 
     new_content = (old + content) if (is_append and existed) else content
     if len(new_content.encode("utf-8")) > CODE_MAX_EDIT_BYTES:
@@ -228,7 +245,7 @@ def ws_write_file(rel, content, mode="overwrite"):
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(new_content)
     rel_path = _ws_rel(full)
-    undo_push(rel_path, old if existed else None)
+    undo_push(rel_path, old_raw if existed else None)
     _analysis_changed(rel_path)
     return {"path": rel_path, "created": not existed,
             "mode": "append" if is_append else "overwrite",
@@ -247,8 +264,7 @@ def ws_edit_file(rel, old_text, new_text):
         raise ValueError("The file is too large to edit in one pass (>%d B)" % CODE_MAX_EDIT_BYTES)
     if not old_text:
         raise ValueError("old_text saknas – ange texten som ska bytas ut")
-    with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
-        cur = f.read()
+    cur_raw, cur = _read_text_strict(full)
 
     # Normalisera radbrytningar
     norm_cur = cur.replace("\r\n", "\n")
@@ -286,7 +302,7 @@ def ws_edit_file(rel, old_text, new_text):
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(updated)
     rel_path = _ws_rel(full)
-    undo_push(rel_path, cur)
+    undo_push(rel_path, cur_raw)
     _analysis_changed(rel_path)
     return {"path": rel_path, "created": False,
             "diff": ws_diff(cur, updated, rel_path)}
@@ -334,8 +350,7 @@ def ws_edit_file_batch(rel, edits):
     _ws_guard_write(full)
     if not os.path.isfile(full):
         raise ValueError("No such file: " + rel)
-    with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
-        cur = f.read()
+    cur_raw, cur = _read_text_strict(full)
 
     modified, applied_count, errors = apply_batch(cur, edits)
 
@@ -352,7 +367,7 @@ def ws_edit_file_batch(rel, edits):
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(modified)
     rel_path = _ws_rel(full)
-    undo_push(rel_path, cur)
+    undo_push(rel_path, cur_raw)
     _analysis_changed(rel_path)
     return {"path": rel_path, "created": False, "applied": applied_count,
             "diff": ws_diff(cur, modified, rel_path)}
@@ -362,7 +377,7 @@ def ws_edit_file_batch(rel, edits):
 # Fria händer-läget är bara tryggt om det går att backa. Stacken lever i minnet
 # (försvinner vid omstart) och håller de senaste ändringarna.
 CODE_UNDO_MAX = 50
-_undo_stack = []            # [{"path": rel, "before": text | None}] – senaste sist
+_undo_stack = []            # [{"path": rel, "before": bytes | None}] – senaste sist (rådata, Issue #155)
 _undo_lock = threading.Lock()
 
 
@@ -414,8 +429,11 @@ def undo_file(rel):
             if os.path.isfile(full):
                 os.remove(full)
             return True, "Removed %s again (the file did not exist before)" % item["path"]
-        with open(full, "w", encoding="utf-8", newline="") as f:
-            f.write(item["before"])
+        before = item["before"]
+        if isinstance(before, str):
+            before = before.encode("utf-8")
+        with open(full, "wb") as f:
+            f.write(before)
         return True, "Restored %s to the content before the change" % item["path"]
     except Exception as e:
         return False, str(e)
