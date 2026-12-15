@@ -11,7 +11,7 @@ import json
 import os
 import urllib.request
 
-from ..config import OLLAMA_URL, code_enabled, code_workspace_root, setting_bool
+from ..config import OLLAMA_URL, code_enabled, code_mode, code_workspace_root, setting_bool
 from ..codex.commands import code_run_enabled, run_command
 from ..codex.gitlab import gitlab_create_issue
 from ..codex.gitops import git_status_info
@@ -164,6 +164,11 @@ def handle_tool_call(name, args):
     CODEX_TOOLS = {"codex_run_command", "codex_write_file", "codex_edit_file", "codex_read_file"}
     if name in CODEX_TOOLS and (not code_enabled() or code_workspace_root() is None):
         raise ValueError("Codex-arbetsyta är inte konfigurerad/aktiverad")
+
+    if name in {"codex_write_file", "codex_edit_file"} and code_mode() == "ask":
+        raise ValueError("Codex is in ask mode; MCP writes require auto_edit or full")
+    if name == "codex_run_command" and code_mode() != "full":
+        raise ValueError("MCP commands require full Codex permission mode")
 
     if name == "codex_read_file":
         path = args.get("path", "")
