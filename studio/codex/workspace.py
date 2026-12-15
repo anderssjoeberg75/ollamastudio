@@ -143,6 +143,8 @@ def ws_search(query, max_results=40, regex=False, ignore_case=False, glob=None):
         match = lambda line: q in line                         # noqa: E731
     pats = [p.strip() for p in re.split(r"[,\s]+", glob or "") if p.strip()]
     hits, scanned, skipped = [], 0, []
+    from .safefs import is_safe_regular_file, open_regular_text
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in CODE_SKIP_DIRS]
         for name in sorted(filenames):
@@ -151,12 +153,14 @@ def ws_search(query, max_results=40, regex=False, ignore_case=False, glob=None):
             if pats and not any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p)
                                 for p in pats):
                 continue
+            if not is_safe_regular_file(root_real, full):
+                continue                     # symlänk ut ur trädet, FIFO, enhet (Issue #136)
             try:
                 if os.path.getsize(full) > CODE_SEARCH_MAX_BYTES:
                     skipped.append(rel)      # hoppa aldrig över i tysthet
                     continue
                 scanned += 1
-                with open(full, "r", encoding="utf-8", errors="strict") as f:
+                with open_regular_text(root_real, full, errors="strict") as f:
                     for n, line in enumerate(f, 1):
                         if match(line):
                             hits.append({"path": rel, "line": n,

@@ -171,6 +171,14 @@ def validate_target_dir(target):
     raise ValueError("target_dir must be an existing directory within the workspace or repositories")
 
 
+def _open_in_tree(root_dir, rel):
+    """Öppna en vanlig fil i det granskade trädet – aldrig via symlänk eller FIFO (Issue #151)."""
+    from ..codex.safefs import open_regular_text
+    if not isinstance(rel, str) or not rel:
+        raise OSError("no file")
+    return open_regular_text(os.path.realpath(root_dir), os.path.join(root_dir, rel))
+
+
 class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=False, email_to="",
@@ -531,9 +539,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
         ignore_dirs = {".git", "node_modules", "vendor", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
         allowed_hidden = {".github", ".gitlab"} if self.use_skills else set()
         collected = []
-        for dirpath, dirnames, filenames in os.walk(root_dir):
+        from ..codex.safefs import is_safe_regular_file
+        root_real = os.path.realpath(root_dir)
+        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
             dirnames[:] = [d for d in dirnames if d not in ignore_dirs and (not d.startswith(".") or d in allowed_hidden)]
             for f in filenames:
+                if not is_safe_regular_file(root_real, os.path.join(dirpath, f)):
+                    continue   # symlänk ut ur trädet, FIFO, enhet (Issue #151)
                 ext = os.path.splitext(f)[1].lower()
                 low = f.lower()
                 host_cfg = self.use_skills and (
@@ -633,7 +645,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if not (self.use_skills and root_dir):
             return None
         try:
-            with open(os.path.join(root_dir, path), "r", encoding="utf-8", errors="replace") as fh:
+            with _open_in_tree(root_dir, path) as fh:
                 content = fh.read(8000)
         except Exception:
             return None
@@ -731,11 +743,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
         )
 
         for u in selected_units:
-            file_path = os.path.join(root_dir, u["path"])
-            if not os.path.exists(file_path):
-                continue
             try:
-                with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                with _open_in_tree(root_dir, u["path"]) as fh:
                     content = fh.read(8000)
             except Exception:
                 continue
@@ -841,14 +850,12 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
         for cand in candidates:
             try:
-                file_path = os.path.join(root_dir, cand.get("file", ""))
                 code_context = ""
-                if os.path.exists(file_path):
-                    try:
-                        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
-                            code_context = fh.read(6000)
-                    except Exception:
-                        pass
+                try:
+                    with _open_in_tree(root_dir, cand.get("file", "")) as fh:
+                        code_context = fh.read(6000)
+                except Exception:
+                    pass
 
                 prompt = (
                     f"Candidate Title: {cand.get('title')}\n"
