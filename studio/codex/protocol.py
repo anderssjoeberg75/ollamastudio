@@ -17,7 +17,7 @@ from .github import github_create_issue
 from .gitlab import gitlab_create_issue
 from .skills import (get_agent, get_skill, get_workflow, list_agents,
                      list_skills, list_workflows)
-from .workspace import (CODE_READ_LINES, ws_current, ws_diff, ws_edit_file,
+from .workspace import (CODE_READ_LINES, compute_edit, ws_current, ws_diff, ws_edit_file,
                         ws_edit_file_batch, ws_list_dir, ws_read_file, ws_resolve,
                         ws_search, ws_tree, ws_write_file)
 from studio.logging_util import get_logger as _get_logger
@@ -575,17 +575,10 @@ def agent_tool_exec(name, args, ctx=None):
 
             # Förhandsvisa ändringen innan vi frågar – användaren ska se vad hen godkänner.
             cur = ws_current(path)
-            norm_cur = cur.replace("\r\n", "\n")
-            norm_old = str(old_text).replace("\r\n", "\n")
-            hits = norm_cur.count(norm_old)
-            if hits == 0 and norm_old.strip() and norm_cur.count(norm_old.strip()) == 1:
-                norm_old = norm_old.strip()
-                hits = 1
-            if hits != 1:
-                return (("ERROR: the text occurs %d times in %s. It must occur exactly once - "
-                         "read the file and include more surrounding lines." % (hits, path)),
-                        {"summary": "ingen unik träff"})
-            preview = ws_diff(norm_cur, norm_cur.replace(norm_old, str(new_text or "").replace("\r\n", "\n"), 1), path)
+            try:
+                preview = ws_diff(cur, compute_edit(cur, old_text, new_text, path), path)
+            except ValueError as e:
+                return ("ERROR: %s" % e, {"summary": "ingen unik träff"})
             if not ctx.ask("edit", "edit:" + path, "Ändra i filen %s" % path, preview):
                 return _denied("editing " + path), {"summary": "nekat: " + path, "denied": True}
             r = ws_edit_file(path, old_text, new_text)

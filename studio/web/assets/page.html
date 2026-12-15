@@ -597,12 +597,12 @@
             <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px">
               <div style="display:flex;flex-direction:column;gap:6px">
                 <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer">
-                  <input type="checkbox" id="harnessCreateIssues" checked>
+                  <input type="checkbox" id="harnessCreateIssues">
                   <span>Automatically create GitHub Issues for confirmed vulnerabilities</span>
                 </label>
                 <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer">
-                  <input type="checkbox" id="harnessSendEmail" checked>
-                  <span>Email report to <b>anders@andrix.se</b> when audit completes</span>
+                  <input type="checkbox" id="harnessSendEmail">
+                  <span>Email the report to the report address under ⚙ Settings when the audit completes</span>
                 </label>
               </div>
               <button class="btn accent" id="harnessStartBtn" onclick="startHarnessRun()">
@@ -779,7 +779,7 @@
               <label>Base branch<input type="text" id="stGhBase" placeholder="main"></label>
               <div class="st-sub">GitLab</div>
               <div class="st-grid">
-                <label>Server URL<input type="text" id="stGlUrl" placeholder="http://gitlab.andrix.se"></label>
+                <label>Server URL<input type="text" id="stGlUrl" placeholder="https://gitlab.example.com"></label>
                 <label>Base branch<input type="text" id="stGlBase" placeholder="main"></label>
               </div>
               <label>Token<input type="password" id="stGlToken" autocomplete="off" placeholder="glpat-… (leave empty to keep)"></label>
@@ -811,7 +811,8 @@
                 <label>Repository<select id="stSecProjSelect"><option value="">Loading repositories…</option></select></label>
                 <label>Production server<input type="text" id="stSecProjServer" placeholder="https://prod.example.com"></label>
               </div>
-              <label>Production token<input type="password" id="stSecProjToken" autocomplete="off" placeholder="(optional)"></label>
+              <label>Production token<input type="password" id="stSecProjToken" autocomplete="off" placeholder="(leave empty to keep the saved token)"></label>
+              <label class="st-check"><input type="checkbox" id="stSecProjClearToken"> Clear saved token</label>
               <div class="st-row">
                 <button class="btn small" type="button" onclick="saveProjectTarget()">Save project server</button>
               </div>

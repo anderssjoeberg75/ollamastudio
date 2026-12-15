@@ -1931,7 +1931,7 @@ class TestGithubRepoFetch(_DBTest):
         self.api = ThreadingHTTPServer(("127.0.0.1", 0), self._Api)
         threading.Thread(target=self.api.serve_forever,
                          kwargs={"poll_interval": 0.02}, daemon=True).start()
-        self._old_api, self._old_auth = gh_mod.GITHUB_API, git_mod._authed_push_url
+        self._old_api, self._old_src = gh_mod.GITHUB_API, gh_mod._clone_source
         gh_mod.GITHUB_API = "http://127.0.0.1:%d" % self.api.server_address[1]
         gh_mod._repos_cache.update({"at": 0, "items": []})
         # Ett riktigt litet git-repo att klona ifrån (i stället för github.com)
@@ -1942,12 +1942,12 @@ class TestGithubRepoFetch(_DBTest):
             fh.write("# test\n")
         self._git(["add", "-A"])
         self._git(["-c", "user.email=t@t", "-c", "user.name=T", "commit", "-qm", "start"])
-        git_mod._authed_push_url = lambda owner, repo, token: self.origin
+        gh_mod._clone_source = lambda owner, repo: self.origin
         w.settings_set({"code_enabled": True, "github_token": "ghp_test",
                         "code_repos_dir": os.path.join(self.tmp, "hämtade")})
 
     def tearDown(self):
-        gh_mod.GITHUB_API, git_mod._authed_push_url = self._old_api, self._old_auth
+        gh_mod.GITHUB_API, gh_mod._clone_source = self._old_api, self._old_src
         gh_mod._repos_cache.update({"at": 0, "items": []})
         self.api.shutdown()
         self.api.server_close()

@@ -65,7 +65,22 @@ def _provider_for(project, provider=""):
     raise ValueError("Repository provider is ambiguous; select GitHub or GitLab")
 
 
+# Etikett på issues som Studio själv skapar. Auto-fix rör bara sådana (Issue #127).
+STUDIO_ISSUE_LABEL = "ollama-studio"
+
+
+def _with_studio_label(labels):
+    if isinstance(labels, str):
+        items = [l.strip() for l in labels.split(",") if l.strip()]
+    else:
+        items = [str(l).strip() for l in (labels or []) if str(l).strip()]
+    if STUDIO_ISSUE_LABEL not in items:
+        items.append(STUDIO_ISSUE_LABEL)
+    return items
+
+
 def _create_repo_issue(title, description="", labels=None, project_slug=None, provider=""):
+    labels = _with_studio_label(labels)
     if _provider_for(project_slug, provider) == "github":
         return github_create_issue(title, description=description, labels=labels, project_slug=project_slug)
     return gitlab_create_issue(title, description=description, labels=labels, project_slug=project_slug)
@@ -83,6 +98,46 @@ def _comment_repo_issue(issue_iid, note, project_slug=None, provider=""):
         return github_comment_issue(issue_iid, note, project_slug=project_slug)
     from .codex.gitlab import gitlab_comment_issue
     return gitlab_comment_issue(issue_iid, note, project_slug=project_slug)
+
+
+def _token_login(provider):
+    """Användarnamnet som hör till den konfigurerade tokenen, eller ""."""
+    if provider == "github":
+        from .codex import github as _gh
+        token, url = setting_str("github_token"), _gh.GITHUB_API + "/user"
+        headers = {"Authorization": "Bearer " + (token or ""), "Accept": "application/vnd.github+json",
+                   "User-Agent": "OllamaStudio"}
+        field = "login"
+    else:
+        from .codex.gitlab import gitlab_api_url
+        token, url = setting_str("gitlab_token"), gitlab_api_url() + "/user"
+        headers = {"PRIVATE-TOKEN": token or "", "User-Agent": "OllamaStudio"}
+        field = "username"
+    if not token:
+        return ""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
+        return str(data.get(field) or "") if isinstance(data, dict) else ""
+    except Exception as e:
+        log.debug("could not resolve token user: %s", e)
+        return ""
+
+
+def _issue_author(issue):
+    author = issue.get("author") or issue.get("user") or ""
+    if isinstance(author, dict):
+        author = author.get("username") or author.get("login") or ""
+    return str(author or "")
+
+
+def _open_fix_request(provider, title, body, base_branch, head_branch):
+    """Öppna en PR (GitHub) eller MR (GitLab) för en auto-fix-gren."""
+    if provider == "github":
+        from .codex.github import github_create_pr
+        return github_create_pr(title, body, base=base_branch, head=head_branch)
+    from .codex.gitlab import gitlab_create_mr
+    return gitlab_create_mr(title, body, target_branch=base_branch, source_branch=head_branch)
 
 
 def _list_repo_issues(project_slug=None, state="opened", provider=""):
@@ -294,6 +349,10 @@ def schedule_save(job_data):
 
     prod_server = (job_data.get("prod_server") or "").strip()
     prod_token_input = job_data.get("prod_token")
+    # Tomt tokenfält i formuläret betyder "oförändrad", aldrig "rensa" (Issue #153).
+    if not isinstance(prod_token_input, str) or not prod_token_input.strip():
+        prod_token_input = None
+    pt_mode_stored = bool(config.project_target_get(project).get("sec_mode")) if project else False
 
     # Om ingen prod_server eller sec_mode angavs i jobbet, kolla om det finns sparat för projektet i project_targets
     if not prod_server or not sec_mode:
@@ -368,8 +427,10 @@ def schedule_save(job_data):
         sec_mode = "safe"
 
     # Spara även till centrala project_targets
-    if prod_server or prod_token or sec_mode:
-        config.project_target_set(project, prod_server, prod_token, sec_mode=sec_mode)
+    # Ett schema får aldrig radera projektets token eller sänka dess sparade läge (Issue #153).
+    if prod_server or prod_token:
+        config.project_target_set(project, prod_server, prod_token or None,
+                                  sec_mode=None if pt_mode_stored else sec_mode)
 
     with _settings_lock:
         conn = sqlite3.connect(config.DB_PATH)
@@ -606,15 +667,19 @@ PONYTAIL_AUDIT_PROMPT = (
 )
 
 
-def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False, provider=""):
-    """Kör ett granskningsvarv i bakgrunden och returnerar (antal_issues, felmeddelande)."""
-    mode = "auto_edit"
+def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False, provider="",
+                              allow_edits=False):
+    """Kör ett granskningsvarv i bakgrunden och returnerar (antal_issues, felmeddelande).
+
+    Granskningar ändrar aldrig koden; bara auto-fix-passet skickar allow_edits=True (Issue #127)."""
+    mode = "auto_edit" if allow_edits else "ask"
     sys_prompt = agent_system_prompt(mode)
     convo = [
         {"role": "system", "content": sys_prompt},
         {"role": "user", "content": prompt}
     ]
-    ctx = AgentRun(lambda ev: None, mode, headless=True, policy={"git": False, "run": False, "edit": True})
+    ctx = AgentRun(lambda ev: None, mode, headless=True,
+                   policy={"git": False, "run": False, "edit": bool(allow_edits)})
     guard = RepeatGuard()
     max_steps = 25
     base = base_url or backends.select_optimal_backend()
@@ -627,7 +692,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
         if model.startswith("antigravity:") or model.startswith("gemini:") or model.startswith("claude:"):
             from .antigravity_bridge import AntigravityStream
             try:
-                stream = AntigravityStream(sent, model)
+                stream = AntigravityStream(sent, model, headless=True)
                 chunks = []
                 for line in stream:
                     try:
@@ -643,7 +708,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                     # Modellen har nått kvotgräns. Gör automatisk fallback till nästa tillgängliga modell
                     fallback_model = "antigravity:gemini-4-argon-medium" if "claude" in model else "antigravity:gemini-3.8-flash-medium"
                     try:
-                        stream = AntigravityStream(sent, fallback_model)
+                        stream = AntigravityStream(sent, fallback_model, headless=True)
                         fallback_chunks = []
                         for line in stream:
                             try:
@@ -751,7 +816,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
 
         # Applicera eventuella filblock (*** FILE: sökväg ... *** END) som modellen returnerat
         from .codex.protocol import parse_edits
-        edits = parse_edits(full)
+        edits = parse_edits(full) if allow_edits else []
         if edits:
             for ed in edits:
                 try:
@@ -779,13 +844,43 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
 
 
 def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, provider=""):
-    """Hämtar öppna issues (fynd) för projektet, väljer optimal modell och åtgärdar dem."""
-    from .codex.router import select_best_model_for_task
-    from .codex.gitops import git_commit_all, git_diff_text, git_push
+    """Åtgärdar öppna fynd som Studio själv rapporterat, ett i taget (Issue #127).
 
+    Bara issues med Studios etikett OCH skrivna av tokenens egen användare tas med:
+    issue-text i ett publikt repo kan annars skrivas av vem som helst. Varje fix görs
+    på en egen gren från en ren arbetsyta, testas, och pushas som PR/MR först när
+    testerna gått igenom. Issuet stängs inte här – det gör PR:en när den mergas."""
+    from .codex.router import select_best_model_for_task
+    from .codex import gitops
+    from .codex import testing
+
+    def git(*args):
+        return gitops._git(list(args))
+
+    def dirty():
+        rc, out, _ = git("status", "--porcelain", "--untracked-files=all")
+        return rc != 0 or bool((out or "").strip())
+
+    def discard_changes():
+        git("reset", "--hard", "-q", "HEAD")
+        git("clean", "-fdq")
+
+    try:
+        provider = _provider_for(project_slug, provider)
+    except ValueError as e:
+        return 0, [str(e)]
     issues = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider)
+    login = _token_login(provider) if issues else ""
+    issues = [i for i in (issues or [])
+              if STUDIO_ISSUE_LABEL in [str(l) for l in (i.get("labels") or [])]
+              and login and _issue_author(i) == login]
     if not issues:
         return 0, []
+    if dirty():
+        return 0, ["Arbetsytan har osparade ändringar – auto-fix hoppades över"]
+    base_branch = gitops.git_current_branch()
+    if not base_branch or base_branch == "HEAD":
+        return 0, ["Ingen utcheckad gren – auto-fix hoppades över"]
 
     # Hämta installerade lokala modeller för att ge till routern
     installed_local = []
@@ -819,10 +914,12 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
         labels = [str(l) for l in raw_labels] if isinstance(raw_labels, list) else [str(raw_labels)]
 
         full_text = f"{title}\n{desc}"
+        # Välj aldrig en extern agent för issue-text (Issue #124).
         route_info = select_best_model_for_task(
             full_text,
             labels=labels,
-            installed_models=installed_local
+            installed_models=installed_local,
+            prefer_local=True,
         )
         chosen_model = route_info.get("model") if isinstance(route_info, dict) else route_info
         rec_agent = route_info.get("agent") if isinstance(route_info, dict) else ""
@@ -836,7 +933,6 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
                     agent_guidance = f"\n\nSPECIALIST DIRECTIVE ({rec_agent}):\n{ag_text[:1200]}\n"
             except Exception:
                 _log.debug("ignored exception", exc_info=True)
-                pass
 
         if status_cb:
             status_cb("Åtgärdar fynd #%s ('%s') med modell %s..." % (iid, title[:35], chosen_model))
@@ -855,62 +951,66 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
             % (title, ", ".join(labels), desc, agent_guidance)
         )
 
-        pass_res = _run_single_headless_pass(
-            fix_prompt, chosen_model, project_slug, base_url=base, return_full_text=True, provider=provider
-        )
-        if len(pass_res) >= 3:
-            _, fix_err, resp_text = pass_res[0], pass_res[1], pass_res[2]
-        else:
-            _, fix_err = pass_res[0], pass_res[1]
-            resp_text = ""
-        if fix_err:
-            errors.append("Issue #%s: %s" % (iid, fix_err))
-            continue
-
-        diff = git_diff_text()
-        has_diff = diff and not diff.startswith("FEL:") and not diff.startswith("ERROR:") and len(diff.strip()) > 0
-        if has_diff:
-            commit_msg = (
-                "fix: resolve %s (issue #%s)\n\n"
-                "Auto-resolved by Ollama Studio Codex using model %s."
-                % (title, iid, chosen_model)
-            )
-            ok_commit, _ = git_commit_all(commit_msg)
-            if ok_commit:
-                _close_repo_issue(iid, project_slug=project_slug, provider=provider)
-                ok_push, push_err = git_push()
-                resolved_count += 1
-                if status_cb:
-                    push_msg = " och pushad" if ok_push else (" (push: %s)" % push_err)
-                    status_cb("Fynd #%s åtgärdat, commitat%s och stängt i repot!" % (iid, push_msg))
-        else:
-            low_resp = (resp_text or "").lower()
-            if any(k in low_resp for k in ("already_fixed", "already_resolved", "redan_åtgärdad", "redan åtgärdat", "redan löst", "redan implementerats", "inte längre ett problem")):
-                _comment_repo_issue(
-                    iid,
-                    f"Automatisk verifiering (modell {chosen_model}): Detta fynd är redan åtgärdat eller överflödigt i källkoden. Stänger issue.",
-                    project_slug=project_slug, provider=provider
-                )
-                _close_repo_issue(iid, project_slug=project_slug, provider=provider)
-                resolved_count += 1
-                if status_cb:
-                    status_cb("Fynd #%s redan åtgärdat i koden – stängt i repot." % iid)
-
-    if resolved_count > 0:
-        git_push()
         try:
-            from .codex.testing import run_project_tests
+            pass_res = _run_single_headless_pass(
+                fix_prompt, chosen_model, project_slug, base_url=base, return_full_text=True,
+                provider=provider, allow_edits=True
+            )
+            fix_err = pass_res[1]
+            resp_text = pass_res[2] if len(pass_res) >= 3 else ""
+            if fix_err:
+                errors.append("Issue #%s: %s" % (iid, fix_err))
+                continue
+            if not dirty():
+                if "already_fixed" in (resp_text or "").lower():
+                    _comment_repo_issue(
+                        iid,
+                        "Automatisk kontroll (modell %s): modellen bedömer att fyndet redan är åtgärdat. "
+                        "Issuet lämnas öppet för manuell bekräftelse." % chosen_model,
+                        project_slug=project_slug, provider=provider)
+                continue
+
+            branch = "ollama-studio/fix-%s-%d" % (iid, int(time.time()))
+            rc, _out, err = git("checkout", "-q", "-b", branch)
+            if rc != 0:
+                errors.append("Issue #%s: kunde inte skapa grenen %s: %s" % (iid, branch, err))
+                continue
+            ok_commit, commit_err = gitops.git_commit_all(
+                "fix: resolve %s (issue #%s)\n\nAuto-resolved by Ollama Studio Codex using model %s."
+                % (title, iid, chosen_model))
+            if not ok_commit:
+                errors.append("Issue #%s: commit misslyckades: %s" % (iid, commit_err))
+                continue
+
             if status_cb:
-                status_cb("Kör projektets tester för att bekräfta att åtgärderna fungerar och inga regressioner uppstått...")
-            passed, test_summary, _ = run_project_tests()
-            test_icon = "✅" if passed else "⚠"
+                status_cb("Kör projektets tester för fynd #%s innan något pushas..." % iid)
+            passed, test_summary, _ = testing.run_project_tests()
+            if passed is not True:
+                reason = "testerna misslyckades" if passed is False else "inga tester kördes"
+                errors.append("Issue #%s: %s (%s) – inget pushades" % (iid, reason, test_summary))
+                continue
+
+            ok_push, push_err = gitops.git_push(branch)
+            if not ok_push:
+                errors.append("Issue #%s: push misslyckades: %s" % (iid, push_err))
+                continue
+            ok_pr, pr_res = _open_fix_request(
+                provider, "fix: %s" % title,
+                "Fixes #%s\n\nAuto-resolved by Ollama Studio using model %s. Tests: %s"
+                % (iid, chosen_model, test_summary), base_branch, branch)
+            note = ("Föreslagen åtgärd: %s" % pr_res) if ok_pr else (
+                "Åtgärden finns på grenen `%s` (PR kunde inte skapas: %s)" % (branch, pr_res))
+            _comment_repo_issue(iid, note, project_slug=project_slug, provider=provider)
+            resolved_count += 1
             if status_cb:
-                status_cb("%s Testverifiering: %s" % (test_icon, test_summary))
-            if not passed and test_summary:
-                errors.append("Testverifiering: %s" % test_summary)
+                status_cb("Fynd #%s åtgärdat och testat – %s" % (iid, note))
         except Exception as e:
-            if status_cb:
-                status_cb("Testverifiering kunde inte slutföras: %s" % e)
+            errors.append("Issue #%s: %s" % (iid, e))
+        finally:
+            # Nästa issue börjar alltid från ren bas-gren (Issue #127).
+            discard_changes()
+            git("checkout", "-q", base_branch)
+            discard_changes()
 
     return resolved_count, errors
 

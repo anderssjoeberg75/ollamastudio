@@ -24,6 +24,8 @@ CODE_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
                   ".idea", ".vscode", "dist", "build", ".mypy_cache"}
 
 _PROTECTED_DIRS = {".git"}
+# Filer som får git att tolka arbetsytans rot som ett bart repo (Issue #148).
+_BARE_REPO_NAMES = {"head", "config", "packed-refs", "objects", "refs"}
 
 
 def _ws_guard_write(full):
@@ -35,6 +37,8 @@ def _ws_guard_write(full):
     parts = [p.lower().rstrip(". ") for p in rel.replace("\\", "/").split("/")]
     if any(p in _PROTECTED_DIRS for p in parts):
         raise ValueError("Skrivning i .git/ är inte tillåten")
+    if parts and parts[0] in _BARE_REPO_NAMES and not os.path.lexists(os.path.join(root, ".git")):
+        raise ValueError("Skrivningen skulle göra arbetsytan till ett git-repo och är inte tillåten")
 
 
 def ws_resolve(rel):
@@ -139,6 +143,8 @@ def ws_search(query, max_results=40, regex=False, ignore_case=False, glob=None):
         match = lambda line: q in line                         # noqa: E731
     pats = [p.strip() for p in re.split(r"[,\s]+", glob or "") if p.strip()]
     hits, scanned, skipped = [], 0, []
+    from .safefs import is_safe_regular_file, open_regular_text
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in CODE_SKIP_DIRS]
         for name in sorted(filenames):
@@ -147,12 +153,14 @@ def ws_search(query, max_results=40, regex=False, ignore_case=False, glob=None):
             if pats and not any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(name, p)
                                 for p in pats):
                 continue
+            if not is_safe_regular_file(root_real, full):
+                continue                     # symlänk ut ur trädet, FIFO, enhet (Issue #136)
             try:
                 if os.path.getsize(full) > CODE_SEARCH_MAX_BYTES:
                     skipped.append(rel)      # hoppa aldrig över i tysthet
                     continue
                 scanned += 1
-                with open(full, "r", encoding="utf-8", errors="strict") as f:
+                with open_regular_text(root_real, full, errors="strict") as f:
                     for n, line in enumerate(f, 1):
                         if match(line):
                             hits.append({"path": rel, "line": n,
@@ -195,6 +203,17 @@ def _closest_snippet(text, query, max_lines=6):
     return ""
 
 
+def _read_text_strict(full):
+    """Läs en fil som (rådata, UTF-8-text). Kastar ValueError för icke-UTF-8 – att
+    redigera den som text skulle tyst ersätta varje sådan byte med U+FFFD (Issue #155)."""
+    with open(full, "rb") as f:
+        raw = f.read()
+    try:
+        return raw, raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("The file is not UTF-8 text - refusing to edit it (it would be corrupted)")
+
+
 def ws_write_file(rel, content, mode="overwrite"):
     """Skriv en fil inom arbetsytan. Stödjer mode='overwrite' (standard) eller 'append'.
     Returnerar en diff. Det gamla innehållet läggs på ångra-stacken så en skrivning alltid
@@ -206,9 +225,15 @@ def ws_write_file(rel, content, mode="overwrite"):
     is_append = str(mode or "").strip().lower() == "append"
     existed = os.path.isfile(full)
     old = ""
+    old_raw = None
     if existed:
-        with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
-            old = f.read()
+        if is_append:
+            old_raw, old = _read_text_strict(full)
+        else:
+            # Ren överskrivning: avkodningen behövs bara för diffen; ångra sparar rådata.
+            with open(full, "rb") as f:
+                old_raw = f.read()
+            old = old_raw.decode("utf-8", errors="replace")
 
     new_content = (old + content) if (is_append and existed) else content
     if len(new_content.encode("utf-8")) > CODE_MAX_EDIT_BYTES:
@@ -220,28 +245,19 @@ def ws_write_file(rel, content, mode="overwrite"):
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(new_content)
     rel_path = _ws_rel(full)
-    undo_push(rel_path, old if existed else None)
+    undo_push(rel_path, old_raw if existed else None)
     _analysis_changed(rel_path)
     return {"path": rel_path, "created": not existed,
             "mode": "append" if is_append else "overwrite",
             "diff": ws_diff(old, new_content, rel_path)}
 
 
-def ws_edit_file(rel, old_text, new_text):
-    """Byt ut en exakt textbit i en fil – motsvarigheten till Claude Codes Edit.
-    Biten måste finnas exakt EN gång (eller entydigt med fuzzy whitespace-matching);
-    annars vet vi inte vilken som menades."""
-    full = ws_resolve(rel)
-    _ws_guard_write(full)
-    if not os.path.isfile(full):
-        raise ValueError("No such file: " + rel)
-    if os.path.getsize(full) > CODE_MAX_EDIT_BYTES:
-        raise ValueError("The file is too large to edit in one pass (>%d B)" % CODE_MAX_EDIT_BYTES)
-    if not old_text:
-        raise ValueError("old_text saknas – ange texten som ska bytas ut")
-    with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
-        cur = f.read()
+def compute_edit(cur, old_text, new_text, rel=""):
+    """Ren funktion: filens nya innehåll efter att old_text bytts mot new_text.
 
+    Delas av förhandsvisningen (protocol) och skrivningen (ws_edit_file), så det
+    användaren godkänner är exakt det som skrivs (Issue #145). Kastar ValueError
+    om texten saknas eller inte är unik."""
     # Normalisera radbrytningar
     norm_cur = cur.replace("\r\n", "\n")
     norm_old = str(old_text).replace("\r\n", "\n")
@@ -268,17 +284,35 @@ def ws_edit_file(rel, old_text, new_text):
         raise ValueError("The text occurs %d times in %s - include more surrounding lines to make it unique" % (hits, rel))
 
     updated = norm_cur.replace(match_used, norm_new, 1)
-    if len(updated.encode("utf-8")) > CODE_MAX_EDIT_BYTES:
-        raise ValueError("Content too large (>%d B)" % CODE_MAX_EDIT_BYTES)
-
     # Issue #46: Bevara CRLF om originalfilen använde det
     if "\r\n" in cur:
         updated = updated.replace("\n", "\r\n")
 
+    return updated
+
+
+def ws_edit_file(rel, old_text, new_text):
+    """Byt ut en exakt textbit i en fil – motsvarigheten till Claude Codes Edit.
+    Biten måste finnas exakt EN gång (eller entydigt med fuzzy whitespace-matching);
+    annars vet vi inte vilken som menades."""
+    full = ws_resolve(rel)
+    _ws_guard_write(full)
+    if not os.path.isfile(full):
+        raise ValueError("No such file: " + rel)
+    if os.path.getsize(full) > CODE_MAX_EDIT_BYTES:
+        raise ValueError("The file is too large to edit in one pass (>%d B)" % CODE_MAX_EDIT_BYTES)
+    if not old_text:
+        raise ValueError("old_text saknas – ange texten som ska bytas ut")
+    cur_raw, cur = _read_text_strict(full)
+
+    updated = compute_edit(cur, old_text, new_text, rel)
+    if len(updated.encode("utf-8")) > CODE_MAX_EDIT_BYTES:
+        raise ValueError("Content too large (>%d B)" % CODE_MAX_EDIT_BYTES)
+
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(updated)
     rel_path = _ws_rel(full)
-    undo_push(rel_path, cur)
+    undo_push(rel_path, cur_raw)
     _analysis_changed(rel_path)
     return {"path": rel_path, "created": False,
             "diff": ws_diff(cur, updated, rel_path)}
@@ -326,8 +360,7 @@ def ws_edit_file_batch(rel, edits):
     _ws_guard_write(full)
     if not os.path.isfile(full):
         raise ValueError("No such file: " + rel)
-    with open(full, "r", encoding="utf-8", errors="replace", newline="") as f:
-        cur = f.read()
+    cur_raw, cur = _read_text_strict(full)
 
     modified, applied_count, errors = apply_batch(cur, edits)
 
@@ -344,7 +377,7 @@ def ws_edit_file_batch(rel, edits):
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(modified)
     rel_path = _ws_rel(full)
-    undo_push(rel_path, cur)
+    undo_push(rel_path, cur_raw)
     _analysis_changed(rel_path)
     return {"path": rel_path, "created": False, "applied": applied_count,
             "diff": ws_diff(cur, modified, rel_path)}
@@ -354,7 +387,7 @@ def ws_edit_file_batch(rel, edits):
 # Fria händer-läget är bara tryggt om det går att backa. Stacken lever i minnet
 # (försvinner vid omstart) och håller de senaste ändringarna.
 CODE_UNDO_MAX = 50
-_undo_stack = []            # [{"path": rel, "before": text | None}] – senaste sist
+_undo_stack = []            # [{"path": rel, "before": bytes | None}] – senaste sist (rådata, Issue #155)
 _undo_lock = threading.Lock()
 
 
@@ -368,9 +401,20 @@ def _analysis_changed(rel):
         pass
 
 
+def _undo_root():
+    try:
+        root = code_workspace_root()
+        return os.path.realpath(root) if root else ""
+    except Exception:
+        return ""
+
+
 def undo_push(rel, before):
+    # Posten minns sin arbetsyta: en headless-körning i ett annat repo får aldrig
+    # ångras mot huvudarbetsytans samnamnade filer (Issue #145).
+    root = _undo_root()
     with _undo_lock:
-        _undo_stack.append({"path": rel, "before": before})
+        _undo_stack.append({"path": rel, "before": before, "root": root})
         del _undo_stack[:-CODE_UNDO_MAX]
 
 
@@ -382,32 +426,38 @@ def undo_clear():
 
 
 def undo_available(rel=None):
+    root = _undo_root()
     with _undo_lock:
+        mine = [it for it in _undo_stack if it.get("root", root) == root]
         if rel is None:
-            return len(_undo_stack)
-        return sum(1 for it in _undo_stack if it["path"] == rel)
+            return len(mine)
+        return sum(1 for it in mine if it["path"] == rel)
 
 
 def undo_file(rel):
     """Backa den senaste skrivningen av en fil. Returnerar (ok, meddelande)."""
     rel = (rel or "").strip()
+    root = _undo_root()
     with _undo_lock:
         idx = None
         for i in range(len(_undo_stack) - 1, -1, -1):
-            if _undo_stack[i]["path"] == rel:
+            if _undo_stack[i]["path"] == rel and _undo_stack[i].get("root", root) == root:
                 idx = i
                 break
         if idx is None:
             return False, "There is nothing to undo for %s" % (rel or "(empty path)")
         item = _undo_stack.pop(idx)
     try:
-        full = ws_resolve(item["path"])
+        full = ws_resolve(item["path"])     # posten hör till den aktuella roten (se ovan)
         if item["before"] is None:
             if os.path.isfile(full):
                 os.remove(full)
             return True, "Removed %s again (the file did not exist before)" % item["path"]
-        with open(full, "w", encoding="utf-8", newline="") as f:
-            f.write(item["before"])
+        before = item["before"]
+        if isinstance(before, str):
+            before = before.encode("utf-8")
+        with open(full, "wb") as f:
+            f.write(before)
         return True, "Restored %s to the content before the change" % item["path"]
     except Exception as e:
         return False, str(e)

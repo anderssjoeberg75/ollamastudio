@@ -153,7 +153,7 @@ class IssueFixerRunTests(_DbTestCase):
                 return_value=_llm_response("Här:\n```python\n" + self.PATCHED + "```\n", total_tokens=123),
             ),
             "harness": mock.patch("studio.harness.engine.VulnerabilityHarnessRunner"),
-            "url": mock.patch.object(fixer, "OMNIROUTE_URL", "http://omniroute.test/v1"),
+            "url": mock.patch("studio.omniroute_bridge.api_base", return_value="http://omniroute.test/v1"),
         }
         self.m = {name: p.start() for name, p in patches.items()}
         for p in patches.values():
@@ -289,10 +289,10 @@ class IssueFixerRunTests(_DbTestCase):
         self.assertEqual(req.full_url, "http://omniroute.test/v1/chat/completions")
         self.assertEqual(json.loads(req.data)["model"], "auto/best-coding")
 
-    def test_missing_omniroute_url_degrades_to_review_instead_of_crashing(self):
-        # Bugg: Request() byggdes utanför try, så tom OMNIROUTE_URL kraschade hela jobbet.
-        with mock.patch.object(fixer, "OMNIROUTE_URL", ""):
-            runner = self._run()
+    def test_unreachable_omniroute_degrades_to_review_instead_of_crashing(self):
+        # Bugg: Request() byggdes utanför try, så ett OmniRoute-fel kraschade hela jobbet.
+        self.m["urlopen"].side_effect = OSError("connection refused")
+        runner = self._run()
         self.assertEqual(runner.status, "needs_review")
         self.assertEqual(self._read_target(), self.ORIGINAL)
         self.m["comment"].assert_called_once()

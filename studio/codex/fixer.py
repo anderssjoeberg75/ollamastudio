@@ -32,7 +32,8 @@ from .github import github_comment_issue, github_fetch_repo, github_list_issues
 from .testing import run_project_tests
 
 log = get_logger("ollamastudio.issue_fixer")
-OMNIROUTE_URL = os.environ.get("OMNIROUTE_URL", "").strip()
+# Metadata som fixern aldrig får skriva: hooks/konfig och CI-flöden (Issue #128).
+_PROTECTED_PARTS = {".git", ".github"}
 
 _active_fix_tasks = {}
 _fix_tasks_lock = threading.Lock()
@@ -40,7 +41,10 @@ _fix_tasks_lock = threading.Lock()
 
 def _safe_repo_path(repo_dir, rel):
     """Säker sökvägskontroll som förhindrar path traversal och symlänkflykt (Issue #17)."""
-    if not rel or os.path.isabs(rel) or ".." in rel.replace("\\", "/").split("/"):
+    parts = (rel or "").replace("\\", "/").split("/")
+    if not rel or os.path.isabs(rel) or ".." in parts:
+        return None
+    if any(p.lower().rstrip(". ") in _PROTECTED_PARTS for p in parts):
         return None
     root = os.path.realpath(repo_dir)
     p = os.path.join(root, rel)
@@ -50,6 +54,26 @@ def _safe_repo_path(repo_dir, rel):
     if os.path.commonpath([root, full]) != root or not os.path.isfile(full):
         return None
     return full
+
+
+def _ask_model(prompt):
+    """Fråga OmniRoute med inställd URL och API-nyckel (samma som chatten använder)."""
+    from ..omniroute_bridge import _headers, api_base
+    payload = {
+        "model": "auto/best-coding",
+        "messages": [
+            {"role": "system", "content": "You are a senior software security engineer. You fix vulnerabilities cleanly and write resilient code."},
+            {"role": "user", "content": prompt}
+        ],
+        "temperature": 0.1
+    }
+    headers = dict(_headers(), **{"Content-Type": "application/json"})
+    req = urllib.request.Request(api_base() + "/chat/completions",
+                                 data=json.dumps(payload).encode("utf-8"), headers=headers)
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    _ask_model.last_usage = (data.get("usage") or {}).get("total_tokens", 0)
+    return data["choices"][0]["message"]["content"]
 
 
 def init_fixer_db():
@@ -205,32 +229,16 @@ class IssueFixerRunner(threading.Thread):
                 "Do NOT include conversational text outside the code block."
             )
 
-            req_url = OMNIROUTE_URL.rstrip("/") + "/chat/completions"
-            payload = {
-                "model": "auto/best-coding",
-                "messages": [
-                    {"role": "system", "content": "You are a senior software security engineer. You fix vulnerabilities cleanly and write resilient code."},
-                    {"role": "user", "content": prompt}
-                ],
-                "temperature": 0.1
-            }
-            body = json.dumps(payload).encode("utf-8")
-
             updated_code = ""
             try:
-                req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})
-                with urllib.request.urlopen(req, timeout=60) as resp:
-                    data = json.loads(resp.read().decode("utf-8", "replace"))
-                    tok_count = data.get("usage", {}).get("total_tokens", 0)
-                    if not tok_count:
-                        tok_count = (len(prompt) + 2000) // 4
-                    self.tokens_used += tok_count
-                    raw_text = data["choices"][0]["message"]["content"]
-                    match = re.search(r"```(?:\w+)?\n(.*?)```", raw_text, re.DOTALL)
-                    if match:
-                        updated_code = match.group(1)
-                    else:
-                        self._log("Model response contained no fenced code block; no patch applied.")
+                raw_text = _ask_model(prompt)
+                tok_count = getattr(_ask_model, "last_usage", 0) or (len(prompt) + 2000) // 4
+                self.tokens_used += tok_count
+                match = re.search(r"```(?:\w+)?\n(.*?)```", raw_text, re.DOTALL)
+                if match:
+                    updated_code = match.group(1)
+                else:
+                    self._log("Model response contained no fenced code block; no patch applied.")
             except Exception as e:
                 self._log(f"OmniRoute request failed: {e}")
 
@@ -261,8 +269,9 @@ class IssueFixerRunner(threading.Thread):
 
             # A. Enhetstester / Testsvit
             passed_tests, sum_tests, det_tests = run_project_tests(root=repo_dir, timeout=60)
-            self._log(f"Test Suite Result: {'PASSED' if passed_tests else 'FAILED'} ({sum_tests})")
-            test_results.append(f"Unit Tests: {'PASSED' if passed_tests else 'WARNING'} — {sum_tests}")
+            test_word = {True: "PASSED", False: "FAILED"}.get(passed_tests, "NOT RUN")
+            self._log(f"Test Suite Result: {test_word} ({sum_tests})")
+            test_results.append(f"Unit Tests: {test_word} — {sum_tests}")
 
             # B. Bandit AST-säkerhetsanalys (om Python)
             if shutil.which("bandit") and any(f.endswith(".py") for f in os.listdir(repo_dir)):

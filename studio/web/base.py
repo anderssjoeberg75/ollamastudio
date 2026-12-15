@@ -61,6 +61,17 @@ def _is_allowed_host(host_str):
         return False
 
 
+def _origin_of(value):
+    """(schema, värd, port) för en URL, med standardport ifylld; None om ogiltig."""
+    try:
+        p = urllib.parse.urlsplit((value or "").strip())
+        if p.scheme not in ("http", "https") or not p.hostname:
+            return None
+        return p.scheme, p.hostname.lower(), p.port or (443 if p.scheme == "https" else 80)
+    except ValueError:
+        return None
+
+
 class BaseHandler(BaseHTTPRequestHandler):
     """Grundplattan för HTTP-hanteraren."""
 
@@ -96,54 +107,39 @@ class BaseHandler(BaseHTTPRequestHandler):
         )
 
     def _csrf_ok(self):
-        """CSRF-skydd: verifierar att tillståndsförändrande POST-anrop inte kommer cross-site (Issue #14)."""
-        if not _is_allowed_host(self.headers.get("Host")):
+        """CSRF-skydd: verifierar att tillståndsförändrande POST-anrop inte kommer cross-site (Issue #14).
+
+        Origin/Referer jämförs som hel origin – schema, värd och port – så att en sida
+        på en annan lokal port inte räknas som samma sajt (Issue #121)."""
+        host = self.headers.get("Host")
+        if not _is_allowed_host(host):
             return False
 
         if TOKEN and self._auth_ok():
             return True
 
         sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_site == "cross-site":
+        if sec_site and sec_site not in ("same-origin", "none"):
             return False
 
-        req_host = _host_name(self.headers.get("Host"))
+        # Bakom en TLS-terminerande proxy är sidans schema https. En cross-origin-
+        # förfrågan från en webbläsare kan inte sätta den här headern utan CORS.
+        scheme = (self.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip().lower()
+        expected = _origin_of("%s://%s" % (scheme, host))
 
         origin = self.headers.get("Origin")
         if origin is not None:
-            if origin == "null":
-                return False
-            try:
-                origin_host = _host_name(urllib.parse.urlparse(origin).netloc)
-                # För att förhindra CSRF måste Origin matcha Host eller så måste X-Requested-With finnas
-                if req_host and origin_host != req_host:
-                    return False
-                return True
-            except Exception:
-                return False
+            return origin != "null" and expected is not None and _origin_of(origin) == expected
 
         ref = self.headers.get("Referer")
         if ref:
-            try:
-                ref_host = _host_name(urllib.parse.urlparse(ref).netloc)
-                if req_host and ref_host != req_host:
-                    return False
-                return True
-            except Exception:
-                return False
+            return expected is not None and _origin_of(ref) == expected
 
-        # Om varken Origin eller Referer finns:
-        # Om anropet kommer från lokal loopback (t.ex. automatiserade verktyg, curl, interna python-tester) tillåter vi det,
-        # eller om anropet har custom header X-Requested-With.
+        # Varken Origin eller Referer: frontendens egen header, eller verktyg (curl,
+        # tester) mot loopback utan webbläsarheaders.
         if self.headers.get("X-Requested-With") == "ollama-studio":
             return True
-
-        # Om anropet kommer utan browser-headers mot en tillåten loopback-host
-        req_host = _host_name(self.headers.get("Host"))
-        if req_host in ("127.0.0.1", "localhost", "::1"):
-            return True
-
-        return False
+        return _host_name(host) in ("127.0.0.1", "localhost", "::1")
 
     def _security_headers(self):
         """Säkerhetsheaders mot clickjacking, MIME-sniffing m.m. (Issue #33)."""
@@ -152,6 +148,24 @@ class BaseHandler(BaseHTTPRequestHandler):
                          "frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+
+    def send_response(self, *args, **kwargs):
+        self._response_started = True
+        return super().send_response(*args, **kwargs)
+
+    def _guarded(self, handler):
+        """Kör en request-hanterare; ett oväntat fel blir 500 JSON i stället för en bruten
+        anslutning med stacktrace (Issue #145)."""
+        self._response_started = False
+        try:
+            return handler()
+        except Exception:
+            _log.exception("unhandled error for %s", getattr(self, "path", "?"))
+            if not getattr(self, "_response_started", False):
+                try:
+                    self._send_json({"error": "internal error"}, 500)
+                except Exception:
+                    _log.debug("could not send 500", exc_info=True)
 
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
@@ -264,3 +278,10 @@ class BaseHandler(BaseHTTPRequestHandler):
                                      method="POST",
                                      headers={"Content-Type": "application/json"})
         return urllib.request.urlopen(req, timeout=300)
+
+
+def _s(data, key, default=""):
+    """Ett strängfält ur en JSON-kropp, strippat. Icke-strängar (tal, listor, objekt)
+    blir default – de får aldrig nå .strip() och krascha hanteraren (Issue #145)."""
+    v = data.get(key) if isinstance(data, dict) else None
+    return v.strip() if isinstance(v, str) else default

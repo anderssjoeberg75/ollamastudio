@@ -338,7 +338,9 @@ class FetchRepoTests(_SettingsTestCase):
         ok, msg, _ = gh.github_fetch_repo("o/r")
         self.assertTrue(ok)
         self.assertIn("uppdaterad", msg)
-        self.assertTrue(self.git.ran("merge --ff-only FETCH_HEAD"))
+        # Snabbspola mot grenens egen origin-gren, aldrig FETCH_HEAD (Issue #134)
+        self.assertTrue(self.git.ran("merge --ff-only refs/remotes/origin/"))
+        self.assertFalse(self.git.ran("merge --ff-only FETCH_HEAD"))
         self.assertFalse(self.git.ran("clone"))
 
     def test_existing_clone_with_local_changes_is_not_merged(self):
@@ -360,11 +362,15 @@ class FetchRepoTests(_SettingsTestCase):
         self.assertNotIn(TOKEN, msg)
         self.assertEqual(path, target)
 
-    def test_existing_clone_with_foreign_origin_is_repointed(self):
+    def test_existing_clone_with_foreign_origin_is_left_alone(self):
+        # En katalog som tillhör ett annat repo pekas inte om och hämtas inte (Issue #135)
         self._existing_clone()
         self.git.answers["remote get-url origin"] = (0, "https://evil.example/o/r.git\n", "")
-        gh.github_fetch_repo("o/r")
-        self.assertEqual(self.git.ran("remote set-url origin")[0]["args"][-1], "https://github.com/o/r.git")
+        ok, msg, _ = gh.github_fetch_repo("o/r")
+        self.assertFalse(ok)
+        self.assertIn("annat repo", msg)
+        self.assertFalse(self.git.ran("remote set-url origin"))
+        self.assertFalse(self.git.ran("fetch"))
 
     def test_diverged_branch_is_reported_not_reset(self):
         self._existing_clone()

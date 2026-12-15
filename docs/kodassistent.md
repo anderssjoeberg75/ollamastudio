@@ -300,7 +300,7 @@ intill modellväljaren heter **🧹 Töm loggen** (inte 🗑): den rensar bara l
 konversationen, aldrig filer.
 
 **Hämta repo från UI:t (v2 & v3):** rullmenyn högst upp i Codex-vyn låter dig välja
-mellan **GitLab** (t.ex. `gitlab.andrix.se` eller `gitlab.com`) och **GitHub**. Med en
+mellan **GitLab** (t.ex. `gitlab.com` eller en egen server) och **GitHub**. Med en
 sparad token listas dina tillgängliga repon automatiskt (`GET /api/gitlab/repos` eller
 `GET /api/github/repos`). Du kan även klicka **➕ Ange repo…** för att ange valfri slug
 (t.ex. `anderssjoeberg75/ollamastudio`) eller full git-URL direkt. Vid **⬇ Hämta & arbeta här**

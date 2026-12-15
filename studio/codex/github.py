@@ -146,6 +146,83 @@ def github_list_repos(limit=200, ttl=120, force=False):
     return items, None
 
 
+def _norm_remote(url):
+    u = (url or "").strip().rstrip("/")
+    if u.endswith(".git"):
+        u = u[:-4]
+    try:
+        p = urllib.parse.urlsplit(u)
+        if p.scheme and p.hostname:
+            port = p.port
+            netloc = p.hostname.lower() + (":%d" % port if port else "")
+            return "%s://%s%s" % (p.scheme.lower(), netloc, p.path)
+    except ValueError:
+        pass
+    return u
+
+
+def _valid_branch(branch, cwd):
+    """Ett grennamn, aldrig en flagga (Issue #134)."""
+    if not branch or branch.startswith("-"):
+        return False
+    return _git(["check-ref-format", "--branch", branch], cwd=cwd)[0] == 0
+
+
+def _update_existing_clone(target, clean_url, slug, branch, auth_env, hide, fetch_source=None):
+    """Uppdatera en befintlig klon utan att röra fel gren eller fel repo.
+
+    Returnerar (ok, meddelande, sökväg). Rör aldrig en katalog vars origin pekar
+    på ett annat repo (Issue #135), byter aldrig gren över osparade ändringar och
+    snabbspolar bara grenen mot sin egen origin-gren (Issue #134)."""
+    branch = (branch or "").strip()
+    if branch and not _valid_branch(branch, target):
+        return False, "Ogiltigt grennamn: %s" % branch, target
+    cur_origin = (_git(["remote", "get-url", "origin"], cwd=target)[1] or "").strip()
+    if not cur_origin:
+        _git(["remote", "add", "origin", clean_url], cwd=target)
+    elif _norm_remote(cur_origin) != _norm_remote(clean_url):
+        return False, ("Katalogen %s tillhör ett annat repo (%s) – inget ändrades"
+                       % (target, hide(cur_origin))), target
+
+    current = (_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=target)[1] or "").strip()
+    want = branch or (current if current != "HEAD" else "")
+    fetch = ["fetch", fetch_source or "origin", "--prune"]
+    if want:
+        fetch.append("+refs/heads/%s:refs/remotes/origin/%s" % (want, want))
+    rc, _out, err = _git(fetch, timeout=180, cwd=target, extra_env=auth_env)
+    if rc != 0:
+        return False, "Kunde inte hämta uppdateringar: " + hide(err)[:300], target
+
+    dirty = bool((_git(["status", "--porcelain"], cwd=target)[1] or "").strip())
+    if dirty:
+        if branch and branch != current:
+            return False, ("Osparade ändringar i %s – bytte inte till grenen %s"
+                           % (current or "?", branch)), target
+        return True, ("%s hämtat – dina osparade ändringar i %s är kvar"
+                      % (slug, current or "?")), target
+
+    if branch and branch != current:
+        has_local = _git(["rev-parse", "--verify", "--quiet", "refs/heads/" + branch], cwd=target)[0] == 0
+        args = (["checkout", branch, "--"] if has_local
+                else ["checkout", "-b", branch, "refs/remotes/origin/" + branch, "--"])
+        rc, _out, err = _git(args, timeout=60, cwd=target)
+        if rc != 0:
+            return False, "Kunde inte byta till grenen %s: %s" % (branch, hide(err)[:300]), target
+        current = branch
+
+    rc = 1
+    if want:
+        rc = _git(["merge", "--ff-only", "refs/remotes/origin/" + want], timeout=60, cwd=target)[0]
+    note = ("uppdaterad" if rc == 0
+            else "hämtat (grenen %s ligger före/isär – inget slogs ihop)" % (current or "?"))
+    return True, "%s %s (gren %s)" % (slug, note, current or "?"), target
+
+
+def _clone_source(owner, name):
+    """Var koden hämtas ifrån (testerna pekar om den till ett lokalt repo)."""
+    return "https://github.com/%s/%s.git" % (owner, name)
+
+
 def github_fetch_repo(slug, branch=""):
     """Klona (eller uppdatera) ett repo och peka arbetsytan dit.
 
@@ -169,58 +246,24 @@ def github_fetch_repo(slug, branch=""):
 
     owner, _, name = slug.partition("/")
     clean_url = "https://github.com/%s/%s.git" % (owner, name)
-    target = os.path.join(root, repo_dir_name(slug))
-    raw_source = gitops._authed_push_url(owner, name, token)
-    if os.path.exists(raw_source):
-        clone_source = raw_source
-        auth_env = None
-    else:
-        clone_source = clean_url
-        auth_env = gitops.git_auth_env(token, "github") if token else None
-
+    target = os.path.join(root, repo_dir_name(slug, host="github.com"))
+    auth_env = gitops.git_auth_env(token, "github", scope="https://github.com/") if token else None
     branch = (branch or "").strip()
 
     def hide(text):
         return (text or "").replace(token, "***")
 
     if os.path.isdir(os.path.join(target, ".git")):
-        # Redan hämtat – säkerställ att origin pekar på GitHub
-        cur_origin = (_git(["remote", "get-url", "origin"], cwd=target)[1] or "").strip()
-        if not cur_origin:
-            _git(["remote", "add", "origin", clean_url], cwd=target)
-        elif cur_origin != clean_url:
-            _git(["remote", "set-url", "origin", clean_url], cwd=target)
-
-        fetch_source = "origin" if not os.path.exists(raw_source) else raw_source
-        rc, _out, err = _git(["fetch", fetch_source, "--prune"], timeout=180, cwd=target, extra_env=auth_env)
-        if rc != 0 and cur_origin and cur_origin != clean_url:
-            dirty = bool((_git(["status", "--porcelain"], cwd=target)[1] or "").strip())
-            if not dirty:
-                _rmtree_force(target)
-
-        if os.path.isdir(os.path.join(target, ".git")):
-            if rc != 0:
-                return False, "Kunde inte hämta uppdateringar: " + hide(err), target
-            if branch:
-                _git(["checkout", branch], timeout=60, cwd=target)
-            current = (_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=target)[1] or "").strip()
-            dirty = bool((_git(["status", "--porcelain"], cwd=target)[1] or "").strip())
-            if dirty:
-                # Rör aldrig ett träd med osparade ändringar – bara hämta hem refsen.
-                return True, ("%s hämtat – dina osparade ändringar i %s är kvar"
-                              % (slug, current or "?")), target
-            rc, _out, err = _git(["merge", "--ff-only", "FETCH_HEAD"], timeout=60, cwd=target)
-            if rc != 0 and cur_origin and cur_origin != clean_url:
-                _git(["reset", "--hard", "FETCH_HEAD"], timeout=60, cwd=target)
-                rc = 0
-            note = ("uppdaterad" if rc == 0
-                    else "hämtat (grenen %s ligger före/isär – inget slogs ihop)" % (current or "?"))
-            return True, "%s %s (gren %s)" % (slug, note, current or "?"), target
+        return _update_existing_clone(target, clean_url, slug, branch, auth_env, hide,
+                                      fetch_source=_clone_source(owner, name))
+    if branch and not _valid_branch(branch, root):
+        return False, "Ogiltigt grennamn: %s" % branch, ""
+    clone_source = _clone_source(owner, name)
 
     args = ["clone", "--depth", "50"]
     if branch:
         args += ["--branch", branch]
-    args += [clone_source, target]
+    args += ["--", clone_source, target]
     rc, _out, err = _git(args, timeout=600, cwd=root, extra_env=auth_env)
     if rc != 0:
         return False, "Kloningen misslyckades: " + hide(err)[:300], ""
@@ -467,7 +510,8 @@ def github_list_issues(project_slug=None, state="open", max_items=200):
                     "description": item.get("body", "") or "",
                     "web_url": item.get("html_url", ""),
                     "labels": [lbl.get("name") if isinstance(lbl, dict) else str(lbl) for lbl in item.get("labels", [])],
-                    "state": item.get("state", "open")
+                    "state": item.get("state", "open"),
+                    "author": (item.get("user") or {}).get("login", "") if isinstance(item.get("user"), dict) else "",
                 })
             if len(data) < per_page:
                 break

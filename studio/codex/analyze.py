@@ -117,6 +117,8 @@ def analyze(root=None, force=False):
 
     langs, key_files, symbols = {}, [], {}
     top_dirs, files_seen, bytes_seen, truncated = {}, 0, 0, False
+    from .safefs import is_safe_regular_file, open_regular_text
+    root_real = os.path.realpath(root)
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames
                              if d not in CODE_SKIP_DIRS and not d.startswith("."))
@@ -129,6 +131,8 @@ def analyze(root=None, force=False):
                 break
             full = os.path.join(dirpath, name)
             rel = os.path.relpath(full, root).replace(os.sep, "/")
+            if not is_safe_regular_file(root_real, full):
+                continue                     # symlänk ut ur trädet, FIFO, enhet (Issue #136)
             try:
                 size = os.path.getsize(full)
             except OSError:
@@ -147,7 +151,7 @@ def analyze(root=None, force=False):
             if lang in (None, "Markdown", "HTML", "CSS", "SQL") or size > ANALYZE_MAX_BYTES:
                 continue
             try:
-                with open(full, "r", encoding="utf-8", errors="replace") as f:
+                with open_regular_text(root_real, full) as f:
                     text = f.read()
             except OSError:
                 continue

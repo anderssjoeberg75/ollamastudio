@@ -23,6 +23,7 @@ import os
 import re
 import json
 import time
+import unicodedata
 import shutil
 import subprocess
 
@@ -229,14 +230,37 @@ def apply_profile(form):
     return out
 
 
+QUANTIZATIONS = ("none", "4bit", "8bit")
+
+
+def _forbidden_char(c):
+    cat = unicodedata.category(c)
+    return cat.startswith("C") or cat in ("Zl", "Zp")
+
+
+_PLAIN_SCALAR = re.compile(r"^(\./)?[A-Za-z0-9_][A-Za-z0-9_./@+~-]*$")
+
+
+def _ys(value):
+    """En YAML-skalär som aldrig kan bryta sig ut ur sin rad: enkla värden skrivs som de
+    är, allt annat som JSON-sträng (giltig YAML, med varje specialtecken escapat)."""
+    value = str(value if value is not None else "")
+    return value if _PLAIN_SCALAR.match(value) else json.dumps(value)
+
+
 def validate(form):
     """Returnera en lista med felmeddelanden (tom lista = allt ok) (Issue #35)."""
     form = form or {}
     errors = []
-    # Kontrollera att inga formulärfält innehåller radbrytningar (skydd mot YAML-injektion)
+    # Inga radbrytningar eller styrtecken i något fält (skydd mot YAML-injektion). PyYAML
+    # räknar även NEL (\x85), U+2028 och U+2029 som radbrytningar (Issue #35, #143).
     for k, v in form.items():
-        if isinstance(v, str) and ("\n" in v or "\r" in v):
-            errors.append(f"Fältet '{k}' får inte innehålla radbrytningar.")
+        if isinstance(v, str) and any(_forbidden_char(c) for c in v):
+            errors.append(f"Fältet '{k}' får inte innehålla radbrytningar eller styrtecken.")
+
+    quant = form.get("quantization")
+    if quant not in (None, "") and str(quant).strip() not in QUANTIZATIONS:
+        errors.append("Okänd kvantisering: %s" % quant)
 
     base = (form.get("base") or "").strip()
     if not base:
@@ -288,14 +312,14 @@ def build_yaml(form):
         % time.strftime("%Y-%m-%d %H:%M"),
         "# Kör med:  soup train --config soup.yaml",
         "",
-        "base: %s" % (form.get("base") or "").strip(),
-        "task: %s" % task,
+        "base: %s" % _ys((form.get("base") or "").strip()),
+        "task: %s" % _ys(task),
         "",
         "data:",
         "  train: %s" % _yaml_path(form.get("data")),
     ]
     if fmt != "auto":
-        lines.append("  format: %s" % fmt)
+        lines.append("  format: %s" % _ys(fmt))
     val_split = _float(form.get("val_split"), 0.1)
     if val_split > 0:
         lines.append("  val_split: %s" % _trim_float(val_split))
@@ -304,15 +328,15 @@ def build_yaml(form):
         "",
         "training:",
         "  epochs: %d" % _num(form.get("epochs"), 3),
-        "  lr: %s" % (str(form.get("lr") or "2e-5").strip()),
-        "  batch_size: %s" % (str(form.get("batch_size") or "auto").strip()),
+        "  lr: %s" % _ys(str(form.get("lr") or "2e-5").strip()),
+        "  batch_size: %s" % _ys(str(form.get("batch_size") or "auto").strip()),
         "  lora:",
         "    r: %d" % _num(form.get("lora_r"), 16),
         "    alpha: %d" % _num(form.get("lora_alpha"), 32),
         "    target_modules: auto",
     ]
     if quant and quant != "none":
-        lines.append("  quantization: %s" % quant)
+        lines.append("  quantization: %s" % _ys(quant))
     if form.get("stream_layers"):
         lines.append("  stream_layers: true      # basmodellen strömmas lager för lager")
     seed = (str(form.get("seed") or "")).strip()
@@ -540,11 +564,19 @@ def _trim_float(value):
 
 
 def _yaml_path(path):
-    """Sökväg i YAML:en. Relativa vägar får ./ så de säkert läses från konfigmappen."""
-    path = (path or "").strip()
-    if path and not os.path.isabs(path) and not path.startswith("."):
-        path = "./" + path
-    return '"%s"' % path if (" " in path or ":" in path) else path
+    """Sökväg i YAML:en, alltid relativ till träningsmappen (där soup.yaml ligger).
+
+    Samma tolkning som train_resolve: inledande / och enhetsbokstav tas bort, så det
+    som valideras är det som skrivs. '..' ut ur mappen vägras (Issue #143)."""
+    raw = (path or "").strip()
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha():
+        raw = raw[2:]
+    rel = os.path.normpath(raw.replace("\\", "/").lstrip("/")) if raw.lstrip("/") else ""
+    if rel in ("", "."):
+        return _ys("")
+    if rel == ".." or rel.startswith("../"):
+        raise ValueError("Datafilen måste ligga i träningsmappen")
+    return _ys("./" + rel)
 
 
 def _short(text, limit=220):

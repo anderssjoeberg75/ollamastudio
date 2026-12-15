@@ -74,9 +74,10 @@ class TestBuildYaml(unittest.TestCase):
         self.assertIn("seed: 42", y)
         self.assertIn('train: "./data/min fil.jsonl"', y)
 
-    def test_absolute_path_kept(self):
+    def test_absolute_path_is_relative_to_training_root(self):
+        # Samma tolkning som train_resolve – det som valideras är det som skrivs (Issue #143).
         y = st.build_yaml(dict(self.FORM, data="/data/set.jsonl"))
-        self.assertIn("train: /data/set.jsonl", y)
+        self.assertIn("train: ./data/set.jsonl", y)
 
 
 class TestValidate(unittest.TestCase):

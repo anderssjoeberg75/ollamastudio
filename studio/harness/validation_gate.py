@@ -10,7 +10,7 @@ from typing import Dict, Any, Tuple, Optional
 
 # Kända "Never-Submit"-mönster (om de inte ingår i en bevisad exploateringskedja)
 NEVER_SUBMIT_PATTERNS = [
-    (r"\b(missing\s+(security\s+)?headers?|x-frame-options|csp|hsts|strict-transport-security|content-security-policy)\b",
+    (r"\bmissing\s+((security\s+)?headers?|(the\s+)?(x-frame-options|csp|hsts|strict-transport-security|content-security-policy)\b)",
      "Missing security headers without demonstrable exploitation PoC"),
     (r"\b(missing\s+(spf|dkim|dmarc))\b",
      "Email authentication record omission (SPF/DKIM/DMARC)"),
@@ -43,28 +43,58 @@ def _poc_text(value):
     return str(value or "").strip()
 
 
-def check_never_submit(candidate: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+# Verkliga injektions-/åtkomstklasser filtreras aldrig bort av Never-Submit (Issue #157).
+_NEVER_FILTER_CWES = {"79", "89", "78", "22", "918"}
+
+# Mönster som bara får skickas in som del av en bevisad kedja.
+_CHAIN_REQUIRED = ("redirect", "headers", "banner", "self-xss")
+
+
+def check_never_submit(candidate: Dict[str, Any], defer_chainable: bool = False) -> Tuple[bool, Optional[str]]:
     """Kontrollerar om ett fynd matchar Never-Submit-listan och saknar bevisad kedja.
-    
+
+    Mönstren matchas mot titel och CWE – inte mot den fria problemtexten, där en riktig
+    XSS kan nämna "no Content-Security-Policy". Med defer_chainable=True avvisas
+    kedjeberoende fynd inte här: de märks med pending_never_submit och avgörs efter
+    att kedjorna byggts (Issue #157).
+
     Returnerar (is_never_submit, reason).
     """
-    # Om fyndet uttryckligen har en bekräftad kedja eller högre CVSS-påverkan, släpp igenom
     if candidate.get("is_chained") or candidate.get("chain"):
         return False, None
 
-    text_to_check = f"{candidate.get('title', '')} {candidate.get('problem', '')} {candidate.get('attack_vector', '')}".lower()
+    if set(re.findall(r"CWE[-_ ]?(\d+)", str(candidate.get("cwe") or ""), re.IGNORECASE)) & _NEVER_FILTER_CWES:
+        return False, None
+
+    text_to_check = f"{candidate.get('title', '')} {candidate.get('cwe', '')}".lower()
 
     for pattern, reason in NEVER_SUBMIT_PATTERNS:
         if re.search(pattern, text_to_check, re.IGNORECASE):
-            # Vissa fynd kräver uttryckligen en exploateringskedja för att inte klassas som Never-Submit
-            # (t.ex. open redirect, missing headers, banner disclosure, self-xss)
-            if "redirect" in pattern or "headers" in pattern or "banner" in pattern or "self-xss" in pattern:
+            if any(k in pattern for k in _CHAIN_REQUIRED):
+                if defer_chainable:
+                    candidate["pending_never_submit"] = reason
+                    return False, None
                 return True, reason
             poc = _poc_text(candidate.get("poc")).lower()
-            if not poc or poc in ("n/a", "none") or "theoretical" in text_to_check:
+            problem = str(candidate.get("problem", "") or "").lower()
+            if not poc or poc in ("n/a", "none") or "theoretical" in text_to_check or "theoretical" in problem:
                 return True, reason
 
     return False, None
+
+
+def _score(candidate, key):
+    """Läs en VVS-poäng: vvs_validation först, sedan kandidaten, standard 1.0.
+    Oläsbart värde räknas som 0.0 – grinden fallerar stängd (Issue #157)."""
+    v = candidate.get("vvs_validation")
+    v = v if isinstance(v, dict) else {}
+    raw = v.get(key, candidate.get(key, 1.0))
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def evaluate_7question_gate(candidate: Dict[str, Any], code_context: str = "") -> Tuple[bool, str, Dict[str, bool]]:
@@ -88,8 +118,7 @@ def evaluate_7question_gate(candidate: Dict[str, Any], code_context: str = "") -
     answers = {}
 
     # Q1: Entrypoint
-    direct = candidate.get("direct_entrypoint", 1.0)
-    answers["Q1_has_entrypoint"] = direct >= 0.3 if isinstance(direct, (int, float)) else True
+    answers["Q1_has_entrypoint"] = _score(candidate, "direct_entrypoint") >= 0.3
     if not answers["Q1_has_entrypoint"]:
         return False, "Gate Fail [Q1]: No reachable entrypoint or input vector identified.", answers
 
@@ -106,8 +135,7 @@ def evaluate_7question_gate(candidate: Dict[str, Any], code_context: str = "") -
         return False, "Gate Fail [Q3]: Defect causes no measurable security harm or privilege gain.", answers
 
     # Q4: Missing Sanitization
-    no_san = candidate.get("no_sanitization_found", 1.0)
-    answers["Q4_lacks_sanitization"] = no_san >= 0.3 if isinstance(no_san, (int, float)) else True
+    answers["Q4_lacks_sanitization"] = _score(candidate, "no_sanitization_found") >= 0.3
     if not answers["Q4_lacks_sanitization"]:
         return False, "Gate Fail [Q4]: Robust framework sanitization or casting exists in flow.", answers
 
@@ -123,7 +151,7 @@ def evaluate_7question_gate(candidate: Dict[str, Any], code_context: str = "") -
 
     # Q7: Practical PoC feasibility
     poc = _poc_text(candidate.get("poc"))
-    answers["Q7_poc_feasible"] = bool(poc and poc.lower() not in ("none", "n/a", "no poc")) or candidate.get("exploitation_feasibility", 1.0) >= 0.4
+    answers["Q7_poc_feasible"] = bool(poc and poc.lower() not in ("none", "n/a", "no poc")) or _score(candidate, "exploitation_feasibility") >= 0.4
     if not answers["Q7_poc_feasible"]:
         return False, "Gate Fail [Q7]: Unable to formulate any actionable exploit payload or reproduction step.", answers
 

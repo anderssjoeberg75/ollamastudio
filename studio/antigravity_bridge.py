@@ -142,7 +142,7 @@ class AntigravityStream:
     b'{"message": {"role": "assistant", "content": "..."}}\\n'
     """
 
-    def __init__(self, messages, model_tag, workspace=None):
+    def __init__(self, messages, model_tag, workspace=None, headless=False):
         self.bin_path = find_agy_bin()
         if not self.bin_path:
             raise FileNotFoundError(
@@ -154,14 +154,25 @@ class AntigravityStream:
         raw_model = model_tag.split(":", 1)[1] if ":" in model_tag else model_tag
         prompt = format_convo_prompt(messages)
 
+        # Prompten går via stdin: ett argv-element är begränsat till 128 KiB och
+        # syns i `ps` för alla lokala användare (Issue #124).
         cmd = [
             self.bin_path,
-            "-p", prompt,
+            "-p", "Continue the conversation provided on standard input.",
             "--model", raw_model,
             "--output-format", "stream-json",
             "--disable-slash-commands",
-            "--dangerously-skip-permissions"
         ]
+        # Den externa agenten får bara agera utan egna godkännanden när användaren
+        # själv valt "fria händer" i en interaktiv körning – aldrig headless/schemalagt.
+        try:
+            from .config import code_mode
+            full = code_mode() == "full"
+        except Exception:
+            _log.debug("ignored exception", exc_info=True)
+            full = False
+        if full and not headless:
+            cmd.append("--dangerously-skip-permissions")
 
         ws = workspace
         if not ws:
@@ -179,16 +190,32 @@ class AntigravityStream:
 
         self._stderr_lines = collections.deque(maxlen=200)
 
+        from .codex.commands import safe_env
         self.proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
             bufsize=1,
-            cwd=cwd
+            cwd=cwd,
+            env=safe_env(),
         )
+
+        def _feed_stdin():
+            # I en egen tråd så att en full stdout-buffert inte kan låsa skrivningen.
+            try:
+                self.proc.stdin.write(prompt)
+            except Exception:
+                _log.debug("ignored exception", exc_info=True)
+            finally:
+                try:
+                    self.proc.stdin.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_feed_stdin, daemon=True).start()
 
         def _drain_stderr():
             try:

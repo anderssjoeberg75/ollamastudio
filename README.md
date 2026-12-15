@@ -87,14 +87,14 @@ harness.
   3. Hunting with taint tracking
   4. Candidate generation
   5. Adversarial validation
-  6. Reports and issues
+  6. Reports, with opt-in issues and e-mail
 
-  Findings are scored with CVSS v3.1. The harness is grounded in 45 framework-based
+  Findings are scored with CVSS v3.1 and can be combined into exploit chains. The harness is grounded in 45 framework-based
   [SecuritySkills](https://github.com/UnitOneAI/SecuritySkills) playbooks, plus 24 specialist skills: 22 from
   [Anthropic-Cybersecurity-Skills](https://github.com/mukul975/Anthropic-Cybersecurity-Skills) and 2 from
   [Claude-Code-CyberSecurity-Skill](https://github.com/Masriyan/Claude-Code-CyberSecurity-Skill) by Riyan Pratama.
 - **Scheduled audits**: recurring security and simplification reviews of GitHub or GitLab repositories. Each
-  finding is filed as an issue.
+  finding is filed as an issue labelled `ollama-studio`; optional auto-resolve opens a tested pull request per fix.
 - **MCP server**: lets Claude Code, Cursor, Windsurf, Gemini CLI or other agents control Ollama Studio over
   the Model Context Protocol.
 
@@ -103,7 +103,9 @@ harness.
   and temperature for each GPU.
 - **"Saved vs Anthropic" counter**: total tokens processed locally across chat, Codex, the harness and the fixer,
   with the estimated cost avoided.
-- **Self-update**: **↻ Update** runs `git pull`, then restarts the server if new code arrived and still compiles.
+- **Self-update**: **↻ Update** runs `git pull --ff-only`, then restarts the server only if `HEAD` moved and the new
+  code still imports. It refuses to run while tracked files have uncommitted changes, rolls back with
+  `git reset --keep` (never `--hard`), and only one update can run at a time.
 - **🎓 AI training**: fine-tune a model on your own examples with [Soup](https://github.com/MakazhanAlpamys/Soup),
   then deploy it to Ollama. This tab is hidden by default.
 
@@ -131,6 +133,8 @@ Open the printed address, e.g. `http://192.168.1.50:8080`, from another computer
 ### Run permanently (systemd)
 
 ```bash
+sudo useradd --system --home-dir /opt/ollamastudio --shell /usr/sbin/nologin ollama-studio
+sudo chown -R ollama-studio: /opt/ollamastudio
 sudo cp /opt/ollamastudio/ollama-studio-web.service /etc/systemd/system/
 sudo nano /etc/systemd/system/ollama-studio-web.service   # optional: path, port, host, token
 sudo systemctl daemon-reload
@@ -140,6 +144,10 @@ journalctl -u ollama-studio-web -f
 
 The unit assumes the code is in `/opt/ollamastudio` and uses port `8080`, listening on `127.0.0.1`. To expose
 the app on the network, uncomment `OLLAMA_STUDIO_HOST=0.0.0.0` and `OLLAMA_STUDIO_TOKEN=…` in the unit, and set `OLLAMA_STUDIO_ALLOWED_HOSTS` to the LAN hostname or IP address clients use.
+
+The unit runs as the unprivileged `ollama-studio` user with `NoNewPrivileges`, `PrivateTmp` and
+`ProtectSystem=full`. That user must own the code directory and every workspace or training directory you
+configure. To use the Docker sandbox, uncomment `SupplementaryGroups=docker`.
 
 ### Configuration (environment variables)
 
@@ -168,7 +176,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `LLAMA_URL` | *(empty)* | A llama.cpp `llama-server` endpoint. If `OLLAMA_URL` is not set, it is used as the default backend. |
 | `OLLAMA_STUDIO_BACKEND_TYPE` | `auto` | Backend type detection: `auto`, or force a specific type. |
 | `OLLAMA_STUDIO_BACKENDS` | *(empty)* | Several instances in the format `label,url,gpu ; label,url,gpu`. See [multi-GPU](#choosing-the-gpu-per-model-one-instance-per-gpu). |
-| `OMNIROUTE_URL` | *(LAN default)* | OpenAI-compatible router used by the harness and the fixer (`auto/best-coding`, `auto/best-reasoning`). If it is unreachable, the local backend is used. |
+| `OMNIROUTE_URL` | `http://localhost:20128/v1` | OpenAI-compatible router used by the harness and the fixer (`auto/best-coding`, `auto/best-reasoning`). If it is unreachable, the local backend is used. |
 | `AGY_PATH` | *(PATH)* | Path to the `agy` CLI for the Antigravity bridge (Gemini or Claude through your subscription). |
 | `OLLAMA_STUDIO_KEEP_ALIVE` | `30m` | How long models stay loaded between messages. `-1` keeps them until restart; empty uses Ollama's default. |
 | `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` | — | Set on the **Ollama service**, not on this app. See [tuned instance](#extra-instance-with-kv-cache-quantization). |
@@ -196,21 +204,30 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_REPOS_DIR` | `~/ollama-studio-repos` | Where fetched repositories are cloned (`owner__name`). |
 | `OLLAMA_STUDIO_CODE_PERMISSION` | `ask` | `ask`, `auto_edit` or `full`. See [permission levels](#permission-levels). |
 | `OLLAMA_STUDIO_CODE_RUN` | `0` | Master switch for running commands. When it is off, Codex runs nothing, whatever the permission level. |
-| `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Command prefixes that run without asking. |
+| `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Commands that run without asking. Extra arguments are allowed only if they are known-safe flags for that tool or paths inside the workspace; anything else asks first. End an entry with ` *` (e.g. `pytest *`) to allow any arguments. |
 | `OLLAMA_STUDIO_CODE_RUN_TIMEOUT` | `120` | Seconds per command (1–600). |
 | `OLLAMA_STUDIO_CODE_STEPS` | `0` | Tool steps per run. `0` means unlimited; loop detection and **■ Stop** still apply. |
 | `OLLAMA_STUDIO_CODE_CTX` | `8192` | `num_ctx` for Codex. Without it, Ollama often uses 2048 and the agent loses its instructions. |
 | `OLLAMA_STUDIO_CODE_TEMP` | `0.2` | Temperature for Codex. |
-| `OLLAMA_STUDIO_CODE_SANDBOX` | `0` | `1` runs commands in Docker with the workspace mounted at `/workspace`, `no-new-privileges`, 2 GB RAM and 2 CPUs. |
+| `OLLAMA_STUDIO_CODE_SANDBOX` | `0` | `1` runs commands in Docker with the workspace mounted at `/workspace` (its `.git` read-only), as your own uid instead of root, with `--cap-drop ALL`, `no-new-privileges`, 2 GB RAM and 2 CPUs. |
 | `OLLAMA_STUDIO_CODE_SANDBOX_IMAGE` | `python:3.12-slim` | Sandbox image. |
 | `OLLAMA_STUDIO_CODE_SANDBOX_NO_NET` | `0` | `1` adds `--network none` for untrusted code. |
 | `GITHUB_TOKEN` | *(empty)* | Used to push, open PRs, create issues and use the GitHub view. |
 | `OLLAMA_STUDIO_GITHUB_BASE` | `main` | Base branch for PRs. |
-| `OLLAMA_STUDIO_GITLAB_URL` | `http://gitlab.andrix.se` | GitLab server, e.g. `https://gitlab.com`. |
-| `GITLAB_TOKEN` | *(empty)* | GitLab personal access token. |
+| `OLLAMA_STUDIO_GITLAB_URL` | *(empty)* | Your GitLab server, e.g. `https://gitlab.com`. Required for GitLab features. |
+| `GITLAB_TOKEN` | *(empty)* | GitLab personal access token. It is only ever sent to the exact scheme, host and port of `OLLAMA_STUDIO_GITLAB_URL`. |
 | `OLLAMA_STUDIO_GITLAB_BASE` | `main` | Base branch for merge requests. |
 | `OLLAMA_STUDIO_MCP` | `0` | Set to `1` to enable the MCP endpoint (`/mcp`). |
 | `OLLAMA_STUDIO_SEC_TARGET`, `OLLAMA_STUDIO_SEC_TOKEN`, `OLLAMA_STUDIO_SEC_MODE` | —, —, `safe` | Target and mode for authorized security testing. |
+| `OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE` | `0` | `1` lets the external pentest scan private (RFC 1918, loopback) addresses. Metadata and link-local addresses stay blocked. |
+
+**Harness reports & e-mail**
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `OLLAMA_STUDIO_REPORT_EMAIL` | *(empty)* | Recipient for harness reports. Nothing is sent unless a run also ticks **Send e-mail**. |
+| `SMTP2GO_API_KEY`, `SMTP2GO_SENDER` | —, `Ollama Studio <ollama-studio@localhost>` | Send reports through SMTP2GO. |
+| `OLLAMA_STUDIO_SMTP_HOST`, `_PORT`, `_USER`, `_PASS`, `_TLS`, `_FROM` | —, `25`, —, —, `0`, `ollama-studio@localhost` | Or send them through your own SMTP server. |
 
 **Hugging Face & training**
 
@@ -234,8 +251,19 @@ The web app can delete models, write files, run commands, train models and start
   authentication.
 - Server-side fetches (web search pages, Hugging Face) are limited to http/https. Addresses are pinned against
   SSRF to private networks.
+- Every state-changing request must come from the app's own origin: scheme, host **and port** are compared, and
+  `Sec-Fetch-Site` must be `same-origin` (CSRF protection).
 - Codex can never leave its workspace. Commands also need `OLLAMA_STUDIO_CODE_RUN=1`, and you can isolate them
   in the Docker sandbox.
+- Search, repository analysis and the harness never follow symlinks out of the tree and never open FIFOs or device
+  files.
+- Git runs hardened against repositories you fetched: no hooks, no `fsmonitor`, no external diff or pager, no
+  `ext::` transport, no system config, and no parent repository above the workspace. Branch names that look like
+  options are rejected, and an existing clone with a different `origin` is never reused.
+- The UI passes every value to inline handlers as escaped JSON, and the pop-out preview runs in a sandboxed
+  iframe without access to the app's storage.
+- The systemd unit runs as an unprivileged `ollama-studio` user with `NoNewPrivileges`, `PrivateTmp` and
+  `ProtectSystem=full`.
 
 ---
 
@@ -379,7 +407,10 @@ reads the project, edits files, runs tests and commits, until the task is done.
   checklist.
 - **Repository analysis**: when you select a repository, Codex receives an overview (languages, key files,
   layout) and a symbol index.
-- **Undo**: every write can be reverted (**↩ Undo** or **Undo last**).
+- **Undo**: every write can be reverted (**↩ Undo** or **Undo last**). Undo restores the exact original bytes and
+  only applies to the workspace the write was made in.
+- **Safe edits**: the diff you approve is computed by the same function that writes the file. Files that are not
+  UTF-8 text are never edited as text (that would corrupt them); overwrite them whole instead.
 - **Without a workspace**: Codex works as a code chat. You can also open a **local folder in the browser**
   (Chrome or Edge, File System Access); Codex then edits files on *your* computer while the server runs elsewhere.
 - **History pruning**: long sessions are trimmed automatically so they fit the model's context.
@@ -393,6 +424,9 @@ reads the project, edits files, runs tests and commits, until the task is done.
 | 🔒 **Ask** (`ask`) | Every write, command and git action pauses with a diff: *Allow · Always allow · Deny*. |
 | ✍ **Auto-edit** (`auto_edit`) | Writes files on its own, but asks before running commands or using git. |
 | ⚡ **Full** (`full`) | Does everything without asking, including commands outside the allowlist. |
+
+The allowlist is strict: an allowlisted tool may only receive flags known to be safe for that tool and paths inside
+the workspace. Anything else (for example `pytest --rootdir=/` or `git -c …`) asks first, even in *Auto-edit*.
 
 See [`docs/kodassistent.md`](docs/kodassistent.md) for the full architecture (written in Swedish).
 
@@ -421,9 +455,10 @@ The **Vuln Harness** view runs a code audit inspired by Cloudflare's and AWS's s
 | 1. **Reconnaissance** | Collects source, infrastructure, CI and dependency files. Runs **Gitleaks**, **Bandit** and **Semgrep** if they are installed, to seed the hunt. |
 | 2. **Coverage ledger** | Assigns each file an attack class and a priority: auth and session, injection, data access, configuration and secrets, container, CI/CD, IaC, dependencies. Scanner hits come first. |
 | 3–4. **VDH hunting** | The hunter model (`auto/best-coding`) traces source-to-sink taint flow, guided by SecuritySkills playbooks, and emits structured candidates with CWE, framework controls, PoC and fix. |
-| 5. **VVS validation** | The validator model (`auto/best-reasoning`) scores each candidate: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. |
+| 5. **VVS validation** | The validator model (`auto/best-reasoning`) scores each candidate: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. A **7-question gate** (reading the validator's scores) and a **Never-Submit** filter (matched on title and CWE; never applied to CWE-79/89/78/22/918) drop non-exploitable findings. |
+| 5a. **Exploit chains** | Confirmed findings are classified by CWE id (word-boundary text only as fallback) and combined into at most one chain per source finding and rule, e.g. open redirect → OAuth token theft. The chain's CVSS score is computed from its own vector. Findings that are only reportable as part of a chain (open redirect, missing headers) are rejected if no chain used them. |
 | 5b. **External pentest** | If explicitly authorized, runs installed `nmap`, `nuclei` and `nikto` against the project's configured production server. Targets must be on the operator-configured allowlist; `safe` mode excludes intrusive templates and scripts. |
-| 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON. Can open GitHub issues for confirmed findings. |
+| 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON. Opening GitHub issues and e-mailing the report are **opt-in** per run. External pentest findings are never published as issues, and duplicates are skipped. |
 
 **Profiles**: *Quick* covers 8 units, *Standard* 18, and *Deep* 35 including general logic files, with larger skill
 budgets. The target can be the active workspace or any GitHub or GitLab repository, which is cloned automatically.
@@ -434,10 +469,14 @@ counter.
 
 The harness can also pentest a server you own. The target is never taken from the prompt: it must be configured as
 the project's production server under **Settings → Security** (or the global security target). Each run additionally
-requires the **authorization** checkbox and a non-empty **Authorized by**. Any URL can be scanned: **Allow any URL**
-is on by default, so a target override does not have to be on the allowlist (uncheck it to restrict to the configured
-servers). Either way, metadata/link-local hosts, embedded credentials and non-HTTP schemes stay blocked, and a
-pentest-only run needs no code workspace.
+requires the **authorization** checkbox and a non-empty **Authorized by**. **Allow any URL** is off by default; turn it
+on to scan a target override that is not one of the configured servers. Either way, metadata/link-local hosts,
+embedded credentials, non-HTTP schemes and non-canonical IP spellings stay blocked. Host names are resolved first and
+every resolved address is checked, so a name cannot point the scan at a blocked or (unless
+`OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE=1`) private address. A pentest-only run needs no code workspace.
+
+A saved production token is kept when you change the server URL or create a schedule; an empty token field means
+"unchanged". Tick **Clear saved token** to remove it.
 
 - **Tools**: `nmap` (top ports + version detection), `nuclei` (CVE/misconfiguration templates) and `nikto`, when
   installed. Nothing is installed automatically.
@@ -450,7 +489,8 @@ pentest-only run needs no code workspace.
 - **Pentest only**: skip the code audit and run just the server scan.
 
 API: `pentest_authorized`, `pentest_authorized_by`, `pentest_targets`, `pentest_mode` (`safe|full`), `pentest_only`,
-`pentest_allow_any` (default `true`; bypasses the allowlist but not the hard target blocks).
+`pentest_allow_any` (default `false`; bypasses the allowlist but not the hard target blocks), `create_issues` and
+`send_email` (both default `false`).
 
 ### SecuritySkills playbooks
 
@@ -549,7 +589,7 @@ API:
 
 ```text
 GET  /api/harness/skills                  → skill catalog
-POST /api/harness/start                   {project, profile, create_issues, use_skills, skills, pentest_authorized, pentest_authorized_by, pentest_targets, pentest_mode, pentest_only, pentest_allow_any}
+POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills, pentest_authorized, pentest_authorized_by, pentest_targets, pentest_mode, pentest_only, pentest_allow_any}
 GET  /api/harness/runs | /api/harness/run/<id>
 GET  /api/security/overview               → local security overview snapshot
 ```
@@ -571,9 +611,15 @@ Gitleaks is available from its release page or your package manager.
   2. Asks a specialist model for a minimal patch.
   3. Verifies the patch with the project's test suite (pytest, npm test, cargo test, go test) plus Bandit,
      Semgrep, Gitleaks and a harness VDH/VVS pass on the patched code.
-  4. If everything passes, comments with the test evidence and closes the issue.
+  4. Comments with the test evidence and keeps the issue open for human review. Tests that could not run are
+     reported as *NOT RUN*, never as passed. The fixer never writes inside `.git/` or `.github/`.
 - **Audit Schedule** (GitHub view): recurring security or simplification ("ponytail") reviews of chosen
-  repositories. They run in the background, and every finding becomes an issue.
+  repositories. They run in the background in read-only mode, and every finding becomes an issue labelled
+  `ollama-studio`.
+- **Auto-resolve** (optional per schedule): only picks up issues labelled `ollama-studio` that were opened by the
+  token's own account. Each fix goes on its own `ollama-studio/fix-<issue>-<time>` branch, the test suite must pass
+  before anything is pushed, and a pull/merge request is opened instead of closing the issue. A dirty working tree
+  is never touched.
 
 ---
 
@@ -583,7 +629,7 @@ Gitleaks is available from its release page or your package manager.
 | --- | --- |
 | **Ollama** | Default. Set `OLLAMA_URL`, or `OLLAMA_STUDIO_BACKENDS` for several instances. |
 | **llama.cpp `llama-server`** | Set `LLAMA_URL`. Uses `/v1/chat/completions` (streaming), `/v1/models`, `/props`, `/health`, and live throughput metrics. |
-| **Google Antigravity** | Runs Gemini and Claude through your existing subscription via the `agy` CLI, with no API keys. Used by chat, Codex and the model router. |
+| **Google Antigravity** | Runs Gemini and Claude through your existing subscription via the `agy` CLI, with no API keys. Used by chat, Codex and the model router. The prompt goes over stdin, secrets are removed from its environment, and it only skips its own permission prompts when Codex is in **Full** mode and a person is watching (never in scheduled runs). |
 | **OmniRoute** | OpenAI-compatible multi-model router (`OMNIROUTE_URL`) used by the harness and the fixer. Falls back to the local backend. |
 
 The **smart model router** sends each task to the best fit:
@@ -642,7 +688,7 @@ pip install "soup-cli[train]"    # Python 3.10–3.12; pulls in PyTorch (several
 | Step | What you do |
 | --- | --- |
 | **1. Data** | Write question and answer rows, point to a `.jsonl` file or paste JSONL. **✨ Create sample data** adds a demo set. The app validates the rows and estimates tokens. |
-| **2. Model & method** | Pick a base model, a method (SFT, DPO or ORPO) and a hardware profile from *CPU only* to *24 GB+*. You can fine-tune the sliders and inspect the generated `soup.yaml`. |
+| **2. Model & method** | Pick a base model, a method (SFT, DPO or ORPO) and a hardware profile from *CPU only* to *24 GB+*. You can fine-tune the sliders and inspect the generated `soup.yaml`. The form is always validated before `soup.yaml` is written: control characters and Unicode line breaks are rejected, values are YAML-escaped, and the dataset path is always relative to the training folder. |
 | **3. Train** | Live progress, loss curve and ETA. Training survives closing the tab. **■ Cancel** stops it. |
 | **4. Use** | **📦 Add to Ollama** exports to GGUF and deploys the model as `soup-<name>`. |
 

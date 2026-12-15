@@ -1,5 +1,6 @@
 """Tester för Antigravity & Claude prenumerationsbrygga."""
 import json
+import subprocess
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -34,9 +35,10 @@ class TestAntigravityBridge(unittest.TestCase):
             self.assertIn("antigravity:claude-sonnet-5-5-medium", names)
             self.assertIn("antigravity:claude-opus-5-5-medium", names)
 
+    @patch("studio.config.code_mode", return_value="ask")
     @patch("studio.antigravity_bridge.find_agy_bin", return_value="fake_agy.exe")
     @patch("subprocess.Popen")
-    def test_antigravity_stream_yields_ollama_format(self, mock_popen, mock_bin):
+    def test_antigravity_stream_yields_ollama_format(self, mock_popen, mock_bin, _mode):
         mock_proc = MagicMock()
         # Simulera NDJSON-ström från agy
         mock_proc.stdout = [
@@ -54,9 +56,9 @@ class TestAntigravityBridge(unittest.TestCase):
         parsed1 = json.loads(chunks[1].decode("utf-8"))
         self.assertEqual(parsed0["message"]["content"], "Hej ")
         self.assertEqual(parsed1["message"]["content"], "världen!")
-        # Kontrollera att --dangerously-skip-permissions finns med i Popen-anropet
+        # Utan "fria händer" får den externa agenten inte hoppa över sina godkännanden (#124)
         cmd_args = mock_popen.call_args[0][0]
-        self.assertIn("--dangerously-skip-permissions", cmd_args)
+        self.assertNotIn("--dangerously-skip-permissions", cmd_args)
 
     @patch("studio.antigravity_bridge.find_agy_bin", return_value="fake_agy.exe")
     @patch("os.path.isdir", return_value=True)
@@ -76,3 +78,47 @@ class TestAntigravityBridge(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AntigravityPermissionTests(unittest.TestCase):
+    """The external agent must not bypass Studio's permissions (#124)."""
+
+    def _start(self, mode, headless=False, prompt="hi"):
+        proc = MagicMock()
+        proc.stdout = iter([])
+        proc.stderr = iter([])
+        with patch("studio.antigravity_bridge.find_agy_bin", return_value="/bin/agy"), \
+                patch("studio.config.code_mode", return_value=mode), \
+                patch("studio.config.code_workspace_root", return_value=None), \
+                patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_x", "MY_SECRET": "s", "OPENAI_API_KEY": "k"}), \
+                patch("subprocess.Popen", return_value=proc) as popen:
+            AntigravityStream([{"role": "user", "content": prompt}], "antigravity:m", headless=headless)
+        return popen, proc
+
+    def test_skip_permissions_only_in_interactive_full_mode(self):
+        popen, _ = self._start("ask")
+        self.assertNotIn("--dangerously-skip-permissions", popen.call_args.args[0])
+        popen, _ = self._start("full", headless=True)
+        self.assertNotIn("--dangerously-skip-permissions", popen.call_args.args[0])
+        popen, _ = self._start("full")
+        self.assertIn("--dangerously-skip-permissions", popen.call_args.args[0])
+
+    def test_prompt_goes_through_stdin_not_argv(self):
+        big = "A" * (200 * 1024)
+        popen, proc = self._start("ask", prompt=big)
+        argv = popen.call_args.args[0]
+        self.assertFalse(any(big in a for a in argv))
+        self.assertEqual(popen.call_args.kwargs["stdin"], subprocess.PIPE)
+        import time
+        for _ in range(50):
+            if proc.stdin.write.called:
+                break
+            time.sleep(0.01)
+        written = "".join(c.args[0] for c in proc.stdin.write.call_args_list)
+        self.assertIn(big, written)
+
+    def test_secrets_are_not_inherited(self):
+        popen, _ = self._start("ask")
+        env = popen.call_args.kwargs["env"]
+        import re
+        self.assertFalse([k for k in env if re.search("TOKEN|SECRET|API_KEY|ACCESS_KEY|_KEY$", k, re.I)])

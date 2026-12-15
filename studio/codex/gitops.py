@@ -17,6 +17,19 @@ def git_available():
     return shutil.which("git") is not None
 
 
+# Repo-styrd konfiguration som annars kör kod på värden (Issue #125, #148):
+# fsmonitor/hooks/ext-protokoll/pager/extern diff, och bara repon som git
+# hittar på egen hand när arbetsytan själv ser ut som ett bart repo.
+_GIT_HARDEN = [
+    "-c", "safe.bareRepository=explicit",
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "protocol.ext.allow=never",
+    "-c", "core.pager=cat",
+    "-c", "diff.external=",
+]
+
+
 def _git(args, timeout=30, extra_env=None, cwd=None):
     """Kör git i arbetsytans rot (eller `cwd`). Returnerar (returkod, stdout, stderr)."""
     root = cwd or code_workspace_root()
@@ -27,10 +40,13 @@ def _git(args, timeout=30, extra_env=None, cwd=None):
     env = dict(os.environ)
     env["GIT_TERMINAL_PROMPT"] = "0"   # fråga aldrig efter lösenord interaktivt
     env["GCM_INTERACTIVE"] = "never"   # förhindra interaktiva dialoger från Git Credential Manager
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # Leta aldrig upp ett föräldrarepo ovanför arbetsytan (Issue #148).
+    env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.realpath(root))
     if extra_env:
         env.update(extra_env)
     try:
-        p = subprocess.run(["git"] + args, cwd=root, capture_output=True, text=True,
+        p = subprocess.run(["git"] + _GIT_HARDEN + list(args), cwd=root, capture_output=True, text=True,
                            timeout=timeout, env=env)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except subprocess.TimeoutExpired:
@@ -40,8 +56,15 @@ def _git(args, timeout=30, extra_env=None, cwd=None):
 
 
 def git_is_repo():
-    rc, out, _ = _git(["rev-parse", "--is-inside-work-tree"])
-    return rc == 0 and out == "true"
+    """Sant bara när arbetsytans rot själv är toppen av ett git-repo (Issue #148)."""
+    root = code_workspace_root()
+    if not root:
+        return False
+    rc, out, _ = _git(["rev-parse", "--show-toplevel"])
+    if rc != 0 or not out:
+        return False
+    norm = lambda p: os.path.normcase(os.path.realpath(p))
+    return norm(out) == norm(root)
 
 
 def git_current_branch():
@@ -175,7 +198,9 @@ def git_commit_all(message):
     message = (message or "").strip()
     if not message:
         return False, "Tomt commit-meddelande"
-    rc, _, err = _git(["add", "-A"])
+    if not git_is_repo():
+        return False, "Arbetsytan är inte ett git-repo"
+    rc, _, err = _git(["add", "-A", "--", "."])
     if rc != 0:
         return False, err
     ident = []

@@ -4,7 +4,7 @@ Startar och följer träningskörningar, och hanterar dataset på disk."""
 import json
 import os
 
-from .base import BaseHandler
+from .base import BaseHandler, _s
 from studio import backends as _backends
 from studio.config import (
     APP_DIR, hf_token, prefs_set, soup_binary, train_resolve,
@@ -30,13 +30,21 @@ class TrainRoutes(BaseHandler):
 
         if action == "config":
             form = data.get("form") or {}
-            errors = TRAIN.validate(form) if data.get("strict") else []
-            yaml_text = TRAIN.build_yaml(form)
+            if not isinstance(form, dict):
+                raise ValueError("form måste vara ett objekt")
+            # Validera alltid – soup.yaml skrivs bara för ett giltigt formulär (Issue #143).
+            errors = TRAIN.validate(form)
+            try:
+                yaml_text = TRAIN.build_yaml(form)
+            except ValueError as e:
+                errors = errors + [str(e)]
+                yaml_text = ""
             if data.get("save"):
                 prefs_set({"train_form": json.dumps(form, ensure_ascii=False)})
-                cfg = train_resolve("soup.yaml", create=True)
-                with open(cfg, "w", encoding="utf-8") as fh:
-                    fh.write(yaml_text)
+                if not errors:
+                    cfg = train_resolve("soup.yaml", create=True)
+                    with open(cfg, "w", encoding="utf-8") as fh:
+                        fh.write(yaml_text)
             return self._send_json({"yaml": yaml_text, "errors": errors})
 
         if action == "start":
@@ -110,8 +118,8 @@ class TrainRoutes(BaseHandler):
 
     def _train_dataset(self, data):
         """Skapa, spara eller granska en datafil i träningsmappen."""
-        action = (data.get("action") or "").strip()
-        name = (data.get("name") or "").strip()
+        action = _s(data, "action")
+        name = _s(data, "name")
         if action == "demo":
             name = name or "exempeldata.jsonl"
             text = TRAIN.demo_jsonl()

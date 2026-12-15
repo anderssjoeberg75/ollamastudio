@@ -171,9 +171,33 @@ def validate_target_dir(target):
     raise ValueError("target_dir must be an existing directory within the workspace or repositories")
 
 
+def _apply_chains_and_deferred(confirmed):
+    """Bygg kedjor av bekräftade fynd; avvisa därefter fynd med pending_never_submit
+    som inte blev kedjade. Returnerar (bekräftade med kedjor överst, nyss avvisade)."""
+    from .chain_builder import build_exploit_chains
+    chains = build_exploit_chains(confirmed)
+    kept, rejected = [], []
+    for c in confirmed:
+        pending = c.pop("pending_never_submit", None)
+        if pending and not c.get("is_chained"):
+            c["rejection_reason"] = f"Never-Submit Rule Triggered: {pending}"
+            rejected.append(c)
+        else:
+            kept.append(c)
+    return list(chains) + kept, rejected
+
+
+def _open_in_tree(root_dir, rel):
+    """Öppna en vanlig fil i det granskade trädet – aldrig via symlänk eller FIFO (Issue #151)."""
+    from ..codex.safefs import open_regular_text
+    if not isinstance(rel, str) or not rel:
+        raise OSError("no file")
+    return open_regular_text(os.path.realpath(root_dir), os.path.join(root_dir, rel))
+
+
 class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
-                 use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
+                 use_skills=True, extra_skills=None, send_email=False, email_to="",
                  apply_all_skills=None, pentest_authorized=False, pentest_authorized_by="",
                  pentest_targets=None, pentest_mode=None, pentest_only=False,
                  pentest_allow_any=False):
@@ -403,17 +427,18 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log("PHASE 5: VVS Adversarial Validation — Calculating AWS formula confidence & generating PoCs...")
             self.confirmed, self.rejected = self._execute_vvs_validation(target_path, self.candidates)
 
-            # Bygg sammansatta exploateringskedjor via Chain Builder (Issue #92)
-            from .chain_builder import build_exploit_chains
+            # Bygg sammansatta exploateringskedjor via Chain Builder (Issue #92) och avvisa
+            # sedan kedjeberoende fynd som inte ingick i någon kedja (Issue #157).
             try:
-                chains = build_exploit_chains(self.confirmed)
+                self.confirmed, late_rejected = _apply_chains_and_deferred(self.confirmed)
             except Exception as e:
                 self._log(f"Exploit chain construction failed: {e}")
-                chains = []
-            if chains:
-                self._log(f"Exploit Chain Builder: Constructed {len(chains)} composite exploit chain(s) from confirmed primitives.")
-                for ch in chains:
-                    self.confirmed.insert(0, ch)  # Placera kedjorna överst
+                late_rejected = []
+            n_chains = len([c for c in self.confirmed if c.get("chain_links")])
+            if n_chains:
+                self._log(f"Exploit Chain Builder: Constructed {n_chains} composite exploit chain(s) from confirmed primitives.")
+            if late_rejected:
+                self.rejected.extend(late_rejected)
 
             # Uppdatera Persistent Security Brain med utfallet (Issue #94)
             c_ids = [c.get("id", "") for c in self.confirmed]
@@ -531,9 +556,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
         ignore_dirs = {".git", "node_modules", "vendor", ".venv", "venv", "__pycache__", "dist", "build", ".idea", ".vscode"}
         allowed_hidden = {".github", ".gitlab"} if self.use_skills else set()
         collected = []
-        for dirpath, dirnames, filenames in os.walk(root_dir):
+        from ..codex.safefs import is_safe_regular_file
+        root_real = os.path.realpath(root_dir)
+        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
             dirnames[:] = [d for d in dirnames if d not in ignore_dirs and (not d.startswith(".") or d in allowed_hidden)]
             for f in filenames:
+                if not is_safe_regular_file(root_real, os.path.join(dirpath, f)):
+                    continue   # symlänk ut ur trädet, FIFO, enhet (Issue #151)
                 ext = os.path.splitext(f)[1].lower()
                 low = f.lower()
                 host_cfg = self.use_skills and (
@@ -633,7 +662,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if not (self.use_skills and root_dir):
             return None
         try:
-            with open(os.path.join(root_dir, path), "r", encoding="utf-8", errors="replace") as fh:
+            with _open_in_tree(root_dir, path) as fh:
                 content = fh.read(8000)
         except Exception:
             return None
@@ -731,11 +760,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
         )
 
         for u in selected_units:
-            file_path = os.path.join(root_dir, u["path"])
-            if not os.path.exists(file_path):
-                continue
             try:
-                with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+                with _open_in_tree(root_dir, u["path"]) as fh:
                     content = fh.read(8000)
             except Exception:
                 continue
@@ -841,14 +867,12 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
         for cand in candidates:
             try:
-                file_path = os.path.join(root_dir, cand.get("file", ""))
                 code_context = ""
-                if os.path.exists(file_path):
-                    try:
-                        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
-                            code_context = fh.read(6000)
-                    except Exception:
-                        pass
+                try:
+                    with _open_in_tree(root_dir, cand.get("file", "")) as fh:
+                        code_context = fh.read(6000)
+                except Exception:
+                    pass
 
                 prompt = (
                     f"Candidate Title: {cand.get('title')}\n"
@@ -895,7 +919,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
                 # Never-Submit Filter & 7-Question Validation Gate (Issue #91)
                 from .validation_gate import check_never_submit, evaluate_7question_gate
-                is_ns, ns_reason = check_never_submit(cand)
+                # Kedjeberoende fynd avgörs efter kedjebygget (Issue #157).
+                is_ns, ns_reason = check_never_submit(cand, defer_chainable=True)
                 if is_ns:
                     verdict = "rejected"
                     conf_score = min(conf_score, 0.25)
@@ -1038,7 +1063,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log(f"Could not save report files: {e}")
 
     def _send_report_email(self, root_dir):
-        recipient = (self.email_to or setting_str("report_email") or "anders@andrix.se").strip()
+        recipient = (self.email_to or setting_str("report_email") or "").strip()
         if not recipient:
             return
 
@@ -1047,7 +1072,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         smtp_user = setting_str("smtp_user") or os.environ.get("SMTP_USER", "")
         smtp_pass = setting_str("smtp_pass") or os.environ.get("SMTP_PASS", "")
         smtp_tls = setting_bool("smtp_tls") or (os.environ.get("SMTP_TLS", "").lower() in ("1", "true", "yes"))
-        smtp_from = setting_str("smtp_from") or os.environ.get("SMTP_FROM", "ollama-studio@andrix.se")
+        smtp_from = setting_str("smtp_from") or os.environ.get("SMTP_FROM", "ollama-studio@localhost")
 
         # Bygg rapport-sammanfattning
         confirmed_count = len(self.confirmed)
@@ -1232,9 +1257,25 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log("No GitHub token configured, skipping automatic issue creation.")
             return
 
-        from ..codex.github import github_create_issue
+        from ..codex.github import github_create_issue, github_list_issues
+        # Dubblettkontroll mot öppna issues och inom körningen (Issue #130).
+        try:
+            seen = {str(i.get("title") or "").strip().lower()
+                    for i in (github_list_issues(project_slug=self.project, state="open") or [])}
+        except Exception as e:
+            self._log(f"Could not list existing issues, skipping issue creation: {e}")
+            return
         for c in self.confirmed:
+            if c.get("pentest"):
+                # Fynd från extern skanning (portar, banners) beskriver produktionens
+                # attackyta och publiceras aldrig som issues – bara i rapporten.
+                continue
             title = c.get("title", "[SEC] Vulnerability")
+            key = str(title).strip().lower()
+            if key in seen:
+                self._log(f"Skipping duplicate issue: {title}")
+                continue
+            seen.add(key)
             conf = c.get("vvs_validation", {}).get("calculated_confidence", 0.9)
             poc = c.get("poc") or c.get("vvs_validation", {}).get("poc", "N/A")
             s2s = c.get("source_to_sink", "N/A")
@@ -1264,7 +1305,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
 
 def start_vulnerability_harness(project, profile="standard", target_dir=None, create_issues=False,
-                                use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
+                                use_skills=True, extra_skills=None, send_email=False, email_to="",
                                 pentest_authorized=False, pentest_authorized_by="",
                                 pentest_targets=None, pentest_mode=None, pentest_only=False,
                                 pentest_allow_any=False):

@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .base import BaseHandler, MAX_BODY_BYTES
+from .base import BaseHandler, MAX_BODY_BYTES, _s
 from .page import _PAGE_BYTES, settings_public
 from .routes_chat import ChatRoutes
 from .routes_codex import CodexRoutes
@@ -114,6 +114,9 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
 
     # ---- GET ----
     def do_GET(self):
+        return self._guarded(self._handle_get)
+
+    def _handle_get(self):
         if not self._host_ok():
             return self._send_json({"error": "bad host"}, 403)
         path = self.path.split("?", 1)[0]
@@ -422,6 +425,9 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         self.send_error(404, "Not found")
     # ---- POST ----
     def do_POST(self):
+        return self._guarded(self._handle_post)
+
+    def _handle_post(self):
         if not self._host_ok():
             return self._send_json({"error": "bad host"}, 403)
         path = self.path.split("?", 1)[0]
@@ -461,12 +467,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if not isinstance(data, dict):
             return self._send_json({"error": "JSON-objekt förväntades"}, 400)
 
-        name = (data.get("name") or "").strip() if isinstance(data.get("name"), str) else ""
+        name = _s(data, "name")
 
         if path == "/api/codex/terminal/run":
             if not code_enabled() or not code_run_enabled():
                 return self._send_json({"ok": False, "error": "Kommandokörning är avstängd"}, 403)
-            cmd = (data.get("cmd") or "").strip() if isinstance(data.get("cmd"), str) else ""
+            cmd = _s(data, "cmd")
             if not cmd:
                 return self._send_json({"error": "cmd saknas"}, 400)
             ok, out = run_command(cmd, force=(code_mode() == "full"))
@@ -524,12 +530,18 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/gitlab/targets":
             raw_proj = data.get("project")
             proj = str(raw_proj).strip() if raw_proj is not None and not isinstance(raw_proj, bool) else ""
-            srv = (data.get("prod_server") or "").strip()
+            srv = _s(data, "prod_server")
             tok = data.get("prod_token")
             sec_mode = data.get("sec_mode")
             if not proj:
                 return self._send_json({"error": "project saknas"}, 400)
-            project_target_set(proj, srv, tok, sec_mode=sec_mode)
+            if data.get("delete") is True:
+                project_target_set(proj, "", None, clear_token=True)
+            else:
+                if not isinstance(tok, str):
+                    tok = None
+                project_target_set(proj, srv, tok or None, sec_mode=sec_mode,
+                                   clear_token=data.get("clear_token") is True)
             return self._send_json({"ok": True, "targets": project_targets_list()})
 
         if path == "/api/harness/start":
@@ -537,9 +549,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             proj = str(raw_proj).strip() if raw_proj is not None and not isinstance(raw_proj, bool) else ""
             raw_prof = data.get("profile")
             profile = str(raw_prof).strip() if raw_prof is not None else "standard"
-            create_issues = bool(data.get("create_issues", True))
-            send_email = bool(data.get("send_email", True))
-            email_to = str(data.get("email_to") or "anders@andrix.se").strip()
+            # Publicering och e-post är opt-in (Issue #130).
+            create_issues = data.get("create_issues", False) is True
+            send_email = data.get("send_email", False) is True
+            email_to = str(data.get("email_to") or setting_str("report_email") or "").strip()
             raw_target = data.get("target_dir")
             target_dir = str(raw_target).strip() if raw_target is not None and not isinstance(raw_target, bool) else ""
             if target_dir:
@@ -559,11 +572,11 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 pentest_targets = str(raw_pentest_targets or "").strip()
             pentest_authorized = data.get("pentest_authorized", False)
             pentest_authorized = pentest_authorized if isinstance(pentest_authorized, bool) else str(pentest_authorized).lower() in ("1", "true", "yes", "on")
-            pentest_authorized_by = str(data.get("pentest_authorized_by") or "").strip()
-            pentest_mode = str(data.get("pentest_mode") or "").strip().lower()
+            pentest_authorized_by = _s(data, "pentest_authorized_by")
+            pentest_mode = _s(data, "pentest_mode").lower()
             pentest_only = data.get("pentest_only", False)
             pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
-            pentest_allow_any = data.get("pentest_allow_any", True)
+            pentest_allow_any = data.get("pentest_allow_any", False)
             pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
             from studio.harness import start_vulnerability_harness
             run_id = start_vulnerability_harness(
@@ -600,14 +613,14 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             return self._send_json({"ok": True, "fix_id": fix_id})
 
         if path == "/api/schedule/delete":
-            jid = (data.get("id") or "").strip()
+            jid = _s(data, "id")
             if not jid:
                 return self._send_json({"error": "id saknas"}, 400)
             schedule_delete(jid)
             return self._send_json({"ok": True})
 
         if path == "/api/schedule/run":
-            jid = (data.get("id") or "").strip()
+            jid = _s(data, "id")
             if not jid:
                 return self._send_json({"error": "id saknas"}, 400)
             job = schedule_get(jid)
@@ -681,13 +694,13 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/agent":
             if not code_toggle_on():   # skisslage funkar utan arbetsyta
                 return self._send_json({"error": "Codex är inte påslagen"}, 400)
-            model = (data.get("model") or "").strip()
+            model = _s(data, "model")
             messages = [m for m in (data.get("messages") or [])
                         if isinstance(m, dict) and m.get("content")]
             if not model or not messages:
                 return self._send_json({"error": "model och messages krävs"}, 400)
             
-            backend_param = data.get("backend")
+            backend_param = _s(data, "backend") or None
             base = backend_url(backend_param)
             return self._run_agent(model, messages, base)
 
@@ -708,7 +721,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                     {"ok": False, "error": "Kommandokörning är avstängd i inställningarna"}, 403)
             # Kör användaren kommandot själv i rutan är det hen som godkänner det:
             # i "fria händer" hoppar vi över allowlisten, annars gäller listan.
-            ok, out = run_command(data.get("cmd", ""), force=(code_mode() == "full"))
+            ok, out = run_command(_s(data, "cmd"), force=(code_mode() == "full"))
             return self._send_json({"ok": ok, "output": out})
 
         if path == "/api/agent/permission":
@@ -725,7 +738,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
 
         if path == "/api/gpu/unload":
             # Ladda ur modellerna som ligger på en GPU, så VRAM:et blir ledigt.
-            label = (data.get("backend") or "").strip()
+            label = _s(data, "backend")
             if label:
                 # Modellen låg i en annan instans än kortets – töm den i stället.
                 ok, info = unload_backend(label)
@@ -811,14 +824,14 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             return self._send_json({"ok": ok, key: msg, "status": git_status_info()})
 
         if path == "/api/chat":
-            model = (data.get("model") or "").strip()
+            model = _s(data, "model")
             messages = data.get("messages") or []
             if not model or not messages:
                 return self._send_json({"error": "model och messages krävs"}, 400)
             opts = data.get("options")
             opts = opts if isinstance(opts, dict) and opts else None
             # Välj backend (GPU-instans) att köra chatten på
-            backend_choice = data.get("backend")
+            backend_choice = _s(data, "backend") or None
             base = backend_url(backend_choice)
 
             # Vad är klockan? Modellen vet inte – tala om det (först i listan, så

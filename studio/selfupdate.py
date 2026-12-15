@@ -18,9 +18,37 @@ _log = _get_logger(__name__)
 # och startar om processen så den nya koden träder i kraft. Kräver att appmappen
 # är ett git-repo. Skild från Codex git-hjälparna (som jobbar mot arbetsytan).
 # --------------------------------------------------------------------------
+_update_lock = threading.Lock()
+
+
+def _git(d, *args, timeout=120):
+    """git i appmappen med fast språk – utdata tolkas aldrig, men felmeddelanden blir förutsägbara."""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    return subprocess.run(["git"] + list(args), cwd=d, env=env,
+                          capture_output=True, text=True, timeout=timeout)
+
+
+def _head(d):
+    r = _git(d, "rev-parse", "HEAD", timeout=30)
+    return (r.stdout or "").strip() if r.returncode == 0 else ""
+
+
 def self_update():
     """git pull --ff-only i appmappen. Returnerar {ok, output, restart, updated}.
-    Startar INTE om själv – handlern gör det efter att svaret skickats."""
+    Startar INTE om själv – handlern gör det efter att svaret skickats.
+
+    Säkerhet (Issue #141): körs aldrig parallellt, vägrar vid ocommittade ändringar i
+    spårade filer, avgör "redan uppdaterad" via HEAD-sha (inte språkberoende text) och
+    rullar tillbaka med reset --keep, som aldrig raderar lokala ändringar."""
+    if not _update_lock.acquire(blocking=False):
+        return {"ok": False, "output": "Uppdatering pågår redan.", "restart": False}
+    try:
+        return _self_update_locked()
+    finally:
+        _update_lock.release()
+
+
+def _self_update_locked():
     d = config.APP_DIR
     if not git_available():
         return {"ok": False, "output": "git är inte installerat på servern.", "restart": False}
@@ -30,8 +58,14 @@ def self_update():
                           "Klona projektet från GitHub för att kunna uppdatera härifrån." % d,
                 "restart": False}
     try:
-        r = subprocess.run(["git", "pull", "--ff-only"], cwd=d,
-                           capture_output=True, text=True, timeout=120)
+        dirty = _git(d, "status", "--porcelain", "--untracked-files=no", timeout=30)
+        if dirty.returncode != 0 or (dirty.stdout or "").strip():
+            return {"ok": False,
+                    "output": "Appmappen har ocommittade ändringar i spårade filer – uppdaterar inte "
+                              "(de skulle annars kunna gå förlorade):\n" + (dirty.stdout or dirty.stderr or "").strip(),
+                    "restart": False}
+        old = _head(d)
+        r = _git(d, "pull", "--ff-only")
     except Exception as e:
         return {"ok": False, "output": "git pull gick inte: %s" % e, "restart": False}
     out = ((r.stdout or "") + (r.stderr or "")).strip()
@@ -39,9 +73,8 @@ def self_update():
         return {"ok": False,
                 "output": out or ("git pull misslyckades (kod %d)" % r.returncode),
                 "restart": False}
-    low = out.lower()
-    already = ("already up to date" in low or "already up-to-date" in low
-               or "up to date" in low)
+    new = _head(d)
+    already = bool(old) and old == new
     if not already:
         # Säkerhetsnät: starta bara om ifall den hämtade koden faktiskt kompilerar och kan importeras (Issue #53)
         # Om repot har ett studio/-paket kontrollerar vi import av studio.web.server och ollama_web,
@@ -61,7 +94,8 @@ def self_update():
                     cwd=d, env=test_env, capture_output=True, text=True, timeout=60
                 )
         if chk.returncode != 0:
-            subprocess.run(["git", "reset", "--hard", "ORIG_HEAD"], cwd=d)
+            if old:
+                _git(d, "reset", "--keep", old, timeout=60)
             return {"ok": False,
                     "output": "Ny kod importeras inte – återställd, startar INTE om:\n"
                               + ((chk.stderr or chk.stdout or "").strip()),

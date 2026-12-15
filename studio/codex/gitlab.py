@@ -1,6 +1,6 @@
 """GitLab: lista dina repon, hämta hem ett, och öppna merge requests.
 
-Stödjer såväl privata/egna GitLab-instanser (t.ex. gitlab.andrix.se) som gitlab.com.
+Stödjer såväl privata/egna GitLab-instanser (t.ex. gitlab.example.com) som gitlab.com.
 Hämtade repon hamnar under OLLAMA_STUDIO_REPOS_DIR, en undermapp per repo.
 """
 import hashlib
@@ -18,7 +18,8 @@ from . import gitops
 from .gitops import (_git, git_auth_env, git_available, git_current_branch, git_is_repo,
                      git_remote_info)
 from .github import (code_repos_root, local_repo_state, local_repos,
-                     _rmtree_force, remove_local_repo, repo_dir_name)
+                     _rmtree_force, _update_existing_clone, _valid_branch,
+                     remove_local_repo, repo_dir_name)
 from studio.logging_util import get_logger as _get_logger
 _log = _get_logger(__name__)
 
@@ -66,11 +67,14 @@ def parse_gitlab_target(target):
         clean_url = "%s://%s/%s.git" % (scheme, host, slug)
         return scheme, host, slug, clean_url
 
-    # Slug-format: owner/repo eller group/subgroup/repo
+    # Slug-format: owner/repo eller group/subgroup/repo. Kräver en konfigurerad
+    # GitLab-URL med schema och värd – ingen hårdkodad reservvärd (Issue #126).
     base = gitlab_base_url()
     parsed = urllib.parse.urlparse(base)
-    scheme = parsed.scheme or "http"
-    host = parsed.netloc or "gitlab.andrix.se"
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None, None, None, None
+    scheme = parsed.scheme
+    host = parsed.netloc
     slug = raw.strip("/").removesuffix(".git")
     if not re.match(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$", slug):
         return None, None, None, None
@@ -142,17 +146,30 @@ def gitlab_list_repos(limit=200, ttl=120, force=False):
     return items, None
 
 
+def _same_origin(url, base):
+    """Samma schema, värd och port (standardport räknas som angiven)."""
+    try:
+        a, b = urllib.parse.urlsplit(url), urllib.parse.urlsplit(base)
+        if not (a.hostname and b.hostname) or a.scheme != b.scheme:
+            return False
+        default = 443 if a.scheme == "https" else 80
+        return a.hostname.lower() == b.hostname.lower() and (a.port or default) == (b.port or default)
+    except ValueError:
+        return False
+
+
 def gitlab_fetch_repo(target, branch=""):
     """Klona (eller uppdatera) ett GitLab-repo och peka arbetsytan dit.
 
-    `target` kan vara en slug (t.ex. "anderssjoeberg75/ollamastudio")
-    eller en full URL (t.ex. "http://gitlab.andrix.se/anderssjoeberg75/ollamastudio.git").
+    `target` kan vara en slug (t.ex. "grupp/projekt", kräver inställd GitLab-URL)
+    eller en full URL (t.ex. "https://gitlab.example.com/grupp/projekt.git").
     Token skrivs aldrig till .git/config: vi klonar via autentiserad URL och
     återställer ren origin-URL.
     """
     scheme, host, slug, clean_url = parse_gitlab_target(target)
     if not slug:
-        return False, "Ogiltigt GitLab-repo (ange ägare/namn eller full url)", ""
+        return False, ("Ogiltigt GitLab-repo (ange ägare/namn med GitLab-URL inställd "
+                       "under ⚙ Inställningar, eller en full url)"), ""
     if host == "github.com":
         from .github import github_fetch_repo
         return github_fetch_repo(slug, branch=branch)
@@ -164,8 +181,12 @@ def gitlab_fetch_repo(target, branch=""):
     if not root:
         return False, "Kunde inte skapa mappen för hämtade repon", ""
 
-    target_dir = os.path.join(root, repo_dir_name(slug))
-    auth_env = git_auth_env(token, "gitlab") if token else None
+    target_dir = os.path.join(root, repo_dir_name(slug, host=host))
+    auth_env = None
+    if token and _same_origin(clean_url, gitlab_base_url()):
+        # Token bara till exakt den konfigurerade GitLab-värden, och bara för den (Issue #126).
+        tgt = urllib.parse.urlsplit(clean_url)
+        auth_env = git_auth_env(token, "gitlab", scope="%s://%s/" % (tgt.scheme, tgt.netloc))
     branch = (branch or "").strip()
 
     def hide(text):
@@ -174,43 +195,14 @@ def gitlab_fetch_repo(target, branch=""):
         return (text or "").replace(token, "***")
 
     if os.path.isdir(os.path.join(target_dir, ".git")):
-        # Redan hämtat – säkerställ att origin pekar på rätt GitLab-URL
-        cur_origin = (_git(["remote", "get-url", "origin"], cwd=target_dir)[1] or "").strip()
-        if not cur_origin:
-            _git(["remote", "add", "origin", clean_url], cwd=target_dir)
-        elif cur_origin != clean_url:
-            _git(["remote", "set-url", "origin", clean_url], cwd=target_dir)
-
-        rc, _out, err = _git(["fetch", "origin", "--prune"], timeout=180, cwd=target_dir, extra_env=auth_env)
-        if rc != 0 and cur_origin and cur_origin != clean_url:
-            # Mismatched remote som inte gick att hämta; klona om rent om osparade ändringar saknas
-            dirty = bool((_git(["status", "--porcelain"], cwd=target_dir)[1] or "").strip())
-            if not dirty:
-                _rmtree_force(target_dir)
-
-        if os.path.isdir(os.path.join(target_dir, ".git")):
-            if rc != 0:
-                return False, "Kunde inte hämta uppdateringar: " + hide(err), target_dir
-            if branch:
-                _git(["checkout", branch], timeout=60, cwd=target_dir)
-            current = (_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=target_dir)[1] or "").strip()
-            dirty = bool((_git(["status", "--porcelain"], cwd=target_dir)[1] or "").strip())
-            if dirty:
-                return True, ("%s hämtat – dina osparade ändringar i %s är kvar"
-                              % (slug, current or "?")), target_dir
-            rc, _out, err = _git(["merge", "--ff-only", "FETCH_HEAD"], timeout=60, cwd=target_dir)
-            if rc != 0 and cur_origin and cur_origin != clean_url:
-                # Vid byte av remote-URL: synka grenen till det nya repots HEAD
-                _git(["reset", "--hard", "FETCH_HEAD"], timeout=60, cwd=target_dir)
-                rc = 0
-            note = ("uppdaterad" if rc == 0
-                    else "hämtat (grenen %s ligger före/isär – inget slogs ihop)" % (current or "?"))
-            return True, "%s %s (gren %s)" % (slug, note, current or "?"), target_dir
+        return _update_existing_clone(target_dir, clean_url, slug, branch, auth_env, hide)
+    if branch and not _valid_branch(branch, root):
+        return False, "Ogiltigt grennamn: %s" % branch, ""
 
     args = ["clone", "--depth", "50"]
     if branch:
         args += ["--branch", branch]
-    args += [clean_url, target_dir]
+    args += ["--", clean_url, target_dir]
     rc, _out, err = _git(args, timeout=600, cwd=root, extra_env=auth_env)
     if rc != 0:
         return False, "Kloningen misslyckades: " + hide(err)[:300], ""
