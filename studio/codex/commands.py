@@ -32,20 +32,69 @@ def safe_env(extra=None):
     return env
 
 
-# Issue #18: Argument som kan köra godtycklig kod trots tillåtet grundkommando
-DENY_FLAGS = {
-    "make": ("--eval", "-E", "-f", "--file", "-C", "--directory", "SHELL="),
-    "go": ("-exec", "-toolexec", "-ldflags", "-gcflags"),
-    "pytest": ("-p", "--pyargs", "-c", "--rootdir", "-o", "--confcutdir"),
-    "npm": ("--script-shell", "--prefix", "-c", "--call", "--node-options"),
+# Issue #123: allowlistade kommandon körs utan godkännande, så extra argument
+# vitlistas per verktyg i stället för att svartlistas. Flaggor som inte står här
+# (t.ex. pytest --basetemp, make -f, go --exec, --output-file) kräver godkännande.
+# Positionella argument måste ligga inom arbetsytan och får inte vara VAR=värde.
+_FLAG = "flag"        # fristående flagga
+_VALUE = "value"      # tar ett värde (nästa argument eller --flagga=värde)
+_PATH = "path"        # tar en sökväg som måste ligga inom arbetsytan
+ALLOWED_FLAGS = {
+    "pytest": {"-q": _FLAG, "-v": _FLAG, "-vv": _FLAG, "-x": _FLAG, "-s": _FLAG, "-l": _FLAG,
+               "--lf": _FLAG, "--ff": _FLAG, "--sw": _FLAG, "--co": _FLAG, "--collect-only": _FLAG,
+               "--no-header": _FLAG, "-k": _VALUE, "-m": _VALUE, "--tb": _VALUE,
+               "--maxfail": _VALUE, "--durations": _VALUE},
+    "unittest": {"-v": _FLAG, "-q": _FLAG, "-f": _FLAG, "-b": _FLAG, "-c": _FLAG,
+                 "-k": _VALUE, "-p": _VALUE, "-s": _PATH, "-t": _PATH},
+    "ruff": {"--fix": _FLAG, "--diff": _FLAG, "--statistics": _FLAG, "-q": _FLAG,
+             "--quiet": _FLAG, "--select": _VALUE, "--ignore": _VALUE},
+    "flake8": {"--count": _FLAG, "--statistics": _FLAG, "-q": _FLAG, "--show-source": _FLAG,
+               "--select": _VALUE, "--ignore": _VALUE, "--max-line-length": _VALUE},
+    "go": {"-v": _FLAG, "-race": _FLAG, "-short": _FLAG, "-cover": _FLAG,
+           "-run": _VALUE, "-count": _VALUE, "-timeout": _VALUE},
+    "cargo": {"--release": _FLAG, "-q": _FLAG, "--quiet": _FLAG, "--lib": _FLAG, "--doc": _FLAG,
+              "-p": _VALUE, "--package": _VALUE, "--test": _VALUE},
 }
 
 
-def _arg_denied(tool, arg):
-    for flag in DENY_FLAGS.get(tool, ()):
-        if arg == flag or arg.startswith(flag + "=") or (flag.endswith("=") and arg.startswith(flag)):
-            return True
-    return False
+def _inside_workspace(arg):
+    root = code_workspace_root()
+    if not root:
+        return False
+    base = os.path.realpath(root)
+    full = os.path.realpath(os.path.join(base, os.path.expanduser(arg) if arg.startswith("~") else arg))
+    try:
+        return os.path.commonpath([base, full]) == base
+    except ValueError:
+        return False
+
+
+def _extra_args_allowed(tool, args):
+    """Sant om varje extra argument är en vitlistad flagga eller en sökväg i arbetsytan."""
+    flags = ALLOWED_FLAGS.get(tool, {})
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("-"):
+            name, eq, value = arg.partition("=")
+            kind = flags.get(name)
+            if kind is None:
+                return False
+            if kind == _FLAG:
+                if eq:
+                    return False
+            else:
+                if not eq:
+                    i += 1
+                    if i >= len(args):
+                        return False
+                    value = args[i]
+                if kind == _PATH and not _inside_workspace(value):
+                    return False
+        elif "=" in arg or not _inside_workspace(arg):
+            return False
+        i += 1
+    return True
 
 
 def code_run_enabled():
@@ -99,15 +148,19 @@ def code_run_allowed(cmd):
             atoks = _split_cmd(allowed)
         except ValueError:
             continue
-        if atoks and toks[:len(atoks)] == atoks:
-            # Om kommandot har extra argument, kontrollera DENY_FLAGS
-            extra_args = toks[len(atoks):]
-            tool = atoks[0].lower()
-            if tool in ("python", "python3") and len(atoks) >= 3 and atoks[1] == "-m":
-                tool = atoks[2].lower()
-            if any(_arg_denied(tool, a) for a in extra_args):
-                return False
-            # Om allowlist-posten inte slutar med wildcard eller har extra argument utan strikt matchning
+        wildcard = len(atoks) > 1 and atoks[-1] == "*"
+        if wildcard:
+            atoks = atoks[:-1]
+        if not atoks or toks[:len(atoks)] != atoks:
+            continue
+        extra_args = toks[len(atoks):]
+        # "verktyg *" i listan är ett uttryckligt val att tillåta alla argument.
+        if wildcard or not extra_args:
+            return True
+        tool = atoks[0].lower()
+        if tool in ("python", "python3") and len(atoks) >= 3 and atoks[1] == "-m":
+            tool = atoks[2].lower()
+        if _extra_args_allowed(tool, extra_args):
             return True
     return False
 

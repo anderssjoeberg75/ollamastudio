@@ -202,7 +202,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_REPOS_DIR` | `~/ollama-studio-repos` | Where fetched repositories are cloned (`owner__name`). |
 | `OLLAMA_STUDIO_CODE_PERMISSION` | `ask` | `ask`, `auto_edit` or `full`. See [permission levels](#permission-levels). |
 | `OLLAMA_STUDIO_CODE_RUN` | `0` | Master switch for running commands. When it is off, Codex runs nothing, whatever the permission level. |
-| `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Command prefixes that run without asking. |
+| `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Commands that run without asking. Extra arguments are allowed only if they are known-safe flags for that tool or paths inside the workspace; anything else asks first. End an entry with ` *` (e.g. `pytest *`) to allow any arguments. |
 | `OLLAMA_STUDIO_CODE_RUN_TIMEOUT` | `120` | Seconds per command (1–600). |
 | `OLLAMA_STUDIO_CODE_STEPS` | `0` | Tool steps per run. `0` means unlimited; loop detection and **■ Stop** still apply. |
 | `OLLAMA_STUDIO_CODE_CTX` | `8192` | `num_ctx` for Codex. Without it, Ollama often uses 2048 and the agent loses its instructions. |
