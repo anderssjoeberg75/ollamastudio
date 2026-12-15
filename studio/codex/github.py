@@ -510,7 +510,8 @@ def github_list_issues(project_slug=None, state="open", max_items=200):
                     "description": item.get("body", "") or "",
                     "web_url": item.get("html_url", ""),
                     "labels": [lbl.get("name") if isinstance(lbl, dict) else str(lbl) for lbl in item.get("labels", [])],
-                    "state": item.get("state", "open")
+                    "state": item.get("state", "open"),
+                    "author": (item.get("user") or {}).get("login", "") if isinstance(item.get("user"), dict) else "",
                 })
             if len(data) < per_page:
                 break

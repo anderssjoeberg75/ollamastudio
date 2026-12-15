@@ -136,35 +136,23 @@ class TestSchedulerAutoFix(unittest.TestCase):
         all_jobs = schedule_list()
         self.assertTrue(any(j["id"] == saved["id"] and j["run_resolve"] for j in all_jobs))
 
-    @patch("studio.codex.testing.run_project_tests", return_value=(True, "312 passed", ""))
     @patch("studio.scheduler._run_single_headless_pass")
     @patch("studio.scheduler._list_repo_issues")
     @patch("studio.scheduler._close_repo_issue")
-    @patch("studio.codex.gitops.git_diff_text")
-    @patch("studio.codex.gitops.git_commit_all")
     @patch("studio.codex.gitops.git_push")
-    def test_run_resolve_findings_pass(self, mock_push, mock_commit, mock_diff, mock_close, mock_list, mock_pass, mock_tests):
-        mock_list.return_value = [
-            {
-                "iid": 42,
-                "title": "[SEC-1] Insecure token storage",
-                "description": "Token sparas i klartext i databasen.",
-                "labels": ["security", "P1"],
-            }
-        ]
-        mock_pass.return_value = (0, None)
-        mock_diff.return_value = "--- a/token.py\n+++ b/token.py\n@@ -1 +1 @@\n-plain\n+hashed"
-        mock_commit.return_value = (True, "committed")
-        mock_close.return_value = (True, "closed")
-        mock_push.return_value = (True, "pushed")
-
-        with patch("studio.codex.router.antigravity_available", return_value=True):
-            resolved, errors = _run_resolve_findings_pass("my/test-project")
-            self.assertEqual(resolved, 1)
-            self.assertEqual(len(errors), 0)
-            mock_commit.assert_called_once()
-            mock_close.assert_called_once_with(42, project_slug="my/test-project", provider="")
-            mock_push.assert_called()
+    def test_run_resolve_findings_pass_ignores_issues_studio_did_not_file(
+            self, mock_push, mock_close, mock_list, mock_pass):
+        # Issue #127: issue-text i ett publikt repo kan skrivas av vem som helst.
+        mock_list.return_value = [{
+            "iid": 42, "title": "[SEC-1] Insecure token storage",
+            "description": "Token sparas i klartext i databasen.", "labels": ["security", "P1"],
+        }]
+        with patch("studio.scheduler._token_login", return_value="studio-bot"):
+            resolved, errors = _run_resolve_findings_pass("my/test-project", provider="github")
+        self.assertEqual((resolved, errors), (0, []))
+        mock_pass.assert_not_called()
+        mock_close.assert_not_called()
+        mock_push.assert_not_called()
 
     @patch("studio.scheduler.setting_str", return_value="dummy_token")
     @patch("studio.scheduler.gitlab_fetch_repo", return_value=(True, "ok", "/tmp/dummy"))
