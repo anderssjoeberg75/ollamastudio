@@ -122,7 +122,7 @@ def ollama_library_search(query, limit=20, timeout=8):
         found = parse_ollama_library(html, limit)
     except Exception:
         _log.debug("ignored exception", exc_info=True)
-        found = []
+        return []
     with _library_lock:
         _library_cache[query.lower()] = (now, found)
         if len(_library_cache) > 100:                     # håll cachen liten
