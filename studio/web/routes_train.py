@@ -30,13 +30,21 @@ class TrainRoutes(BaseHandler):
 
         if action == "config":
             form = data.get("form") or {}
-            errors = TRAIN.validate(form) if data.get("strict") else []
-            yaml_text = TRAIN.build_yaml(form)
+            if not isinstance(form, dict):
+                raise ValueError("form måste vara ett objekt")
+            # Validera alltid – soup.yaml skrivs bara för ett giltigt formulär (Issue #143).
+            errors = TRAIN.validate(form)
+            try:
+                yaml_text = TRAIN.build_yaml(form)
+            except ValueError as e:
+                errors = errors + [str(e)]
+                yaml_text = ""
             if data.get("save"):
                 prefs_set({"train_form": json.dumps(form, ensure_ascii=False)})
-                cfg = train_resolve("soup.yaml", create=True)
-                with open(cfg, "w", encoding="utf-8") as fh:
-                    fh.write(yaml_text)
+                if not errors:
+                    cfg = train_resolve("soup.yaml", create=True)
+                    with open(cfg, "w", encoding="utf-8") as fh:
+                        fh.write(yaml_text)
             return self._send_json({"yaml": yaml_text, "errors": errors})
 
         if action == "start":
