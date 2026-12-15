@@ -145,7 +145,7 @@ class IssueFixerRunTests(_DbTestCase):
             "fetch": mock.patch.object(fixer, "github_fetch_repo", return_value=(True, "ok", self.repo_dir)),
             "list_issues": mock.patch.object(fixer, "github_list_issues", return_value=[]),
             "comment": mock.patch.object(fixer, "github_comment_issue"),
-            "close": mock.patch.object(fixer, "github_close_issue", return_value=(True, "closed")),
+            "close": mock.patch("studio.codex.github.github_close_issue", return_value=(True, "closed")),
             "tests": mock.patch.object(fixer, "run_project_tests", return_value=(True, "3 passed", "")),
             "which": mock.patch.object(fixer.shutil, "which", return_value=None),
             "urlopen": mock.patch.object(
@@ -179,17 +179,30 @@ class IssueFixerRunTests(_DbTestCase):
         with open(self.target, encoding="utf-8") as fh:
             return fh.read()
 
-    def test_happy_path_patches_file_comments_and_closes_issue(self):
+    def test_happy_path_patches_file_comments_and_keeps_issue_open(self):
         runner = self._run()
         self.assertEqual(self._read_target(), self.PATCHED)
-        self.assertEqual(runner.status, "completed")
+        self.assertEqual(runner.status, "needs_review")
         self.assertEqual(runner.stage, "done")
         self.assertEqual(runner.progress, 100)
         self.assertTrue(runner.test_passed)
-        self.m["close"].assert_called_once_with(5, project_slug="owner/repo")
+        self.m["close"].assert_not_called()
         body = self.m["comment"].call_args[0][1]
         self.assertIn("**Patch applicerad**: Ja", body)
         self.assertIn("**Tester**: Godkända", body)
+
+    def test_success_without_pushed_commit_keeps_issue_open(self):
+        runner = self._run()
+        self.assertEqual(self._read_target(), self.PATCHED)
+        self.assertEqual(runner.status, "needs_review")
+        self.m["close"].assert_not_called()
+
+    def test_unfenced_model_response_does_not_overwrite_file(self):
+        self.m["urlopen"].return_value = _llm_response("Here is an explanation of the proposed change.")
+        runner = self._run()
+        self.assertEqual(self._read_target(), self.ORIGINAL)
+        self.assertEqual(runner.status, "needs_review")
+        self.m["close"].assert_not_called()
 
     def test_tokens_from_llm_usage_are_counted(self):
         runner = self._run()
@@ -198,7 +211,7 @@ class IssueFixerRunTests(_DbTestCase):
     def test_status_is_persisted_with_finished_timestamp(self):
         self._run()
         status = fixer.get_issue_fix_status("fix-test0001")
-        self.assertEqual(status["status"], "completed")
+        self.assertEqual(status["status"], "needs_review")
         self.assertTrue(status["test_passed"])
         self.assertIsNotNone(status["finished_at"])
         self.assertIn("Patch applied to calc.py", status["log"])
