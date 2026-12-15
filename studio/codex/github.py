@@ -440,8 +440,8 @@ def github_list_issues(project_slug=None, state="open", max_items=200):
     owner, repo = slug.split("/", 1)
     all_issues = []
     page = 1
+    per_page = min(100, max_items)
     while len(all_issues) < max_items:
-        per_page = min(100, max_items - len(all_issues))
         url = f"{GITHUB_API}/repos/{owner}/{repo}/issues?state={state}&per_page={per_page}&page={page}"
         req = urllib.request.Request(
             url,
@@ -475,7 +475,7 @@ def github_list_issues(project_slug=None, state="open", max_items=200):
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             break
-    return all_issues
+    return all_issues[:max_items]
 
 
 def github_comment_issue(issue_number, note, project_slug=None):

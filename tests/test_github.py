@@ -583,6 +583,21 @@ class IssueApiTests(_SettingsTestCase):
         self.assertIn("state=all", urls[0])
         self.assertIn("page=2", urls[1])
 
+    def test_list_issues_keeps_page_size_when_filtering_pull_requests(self):
+        from urllib.parse import parse_qs, urlparse
+
+        rows = [{"number": i, **({"pull_request": {}} if i <= 10 else {})}
+                for i in range(1, 251)]
+
+        def page(req, **kwargs):
+            query = parse_qs(urlparse(req.full_url).query)
+            size, number = int(query["per_page"][0]), int(query["page"][0])
+            return _http_response(rows[(number - 1) * size:number * size])
+
+        with mock.patch.object(gh.urllib.request, "urlopen", side_effect=page):
+            issues = gh.github_list_issues("o/r", max_items=200)
+        self.assertEqual([item["iid"] for item in issues], list(range(11, 211)))
+
     def test_list_issues_respects_max_items(self):
         page = [{"number": i} for i in range(5)]
         with mock.patch.object(gh.urllib.request, "urlopen", return_value=_http_response(page)) as uo:
