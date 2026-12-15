@@ -151,6 +151,26 @@ def init_harness_db():
             conn.close()
 
 
+def validate_target_dir(target):
+    """Return a canonical target inside a configured workspace or repository root."""
+    if not target:
+        return None
+    from ..config import code_workspace_root
+    from ..codex.github import code_repos_root
+
+    real = os.path.realpath(target)
+    for root in (code_workspace_root(), code_repos_root()):
+        if not root:
+            continue
+        base = os.path.realpath(root)
+        try:
+            if os.path.commonpath((base, real)) == base and os.path.isdir(real):
+                return real
+        except ValueError:
+            continue
+    raise ValueError("target_dir must be an existing directory within the workspace or repositories")
+
+
 class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=True, email_to="anders@andrix.se",
@@ -161,7 +181,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.run_id = run_id
         self.project = project
         self.profile = profile
-        self.target_dir = target_dir
+        self.target_dir = validate_target_dir(target_dir)
         self.create_issues = create_issues
         self.send_email = send_email
         self.email_to = email_to
@@ -249,13 +269,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 conn.close()
 
     def _pentest_workspace(self):
-        """Katalog för rapportartefakter. Pentest kräver ingen kodarbetsyta."""
-        from ..config import code_workspace_root
-        root = self.target_dir or code_workspace_root()
-        if not root:
-            root = os.path.join(
-                tempfile.gettempdir(), "vulnerability-harness", self.run_id)
-        return root
+        """Use an isolated directory for pentest-only reports."""
+        if not hasattr(self, "_pentest_report_dir"):
+            self._pentest_report_dir = tempfile.mkdtemp(prefix="vulnerability-harness-")
+        return self._pentest_report_dir
 
     def run(self):
         self.start_time = time.time()
