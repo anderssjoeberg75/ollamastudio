@@ -119,7 +119,7 @@ web app's port needs to be reachable, not Ollama itself. The web app does **not*
 ```bash
 git clone https://github.com/anderssjoeberg75/ollamastudio.git /opt/ollamastudio
 cd /opt/ollamastudio
-OLLAMA_STUDIO_HOST=0.0.0.0 OLLAMA_STUDIO_TOKEN=my-secret python3 ollama_web.py
+OLLAMA_STUDIO_HOST=0.0.0.0 OLLAMA_STUDIO_ALLOWED_HOSTS=192.168.1.50 OLLAMA_STUDIO_TOKEN=my-secret python3 ollama_web.py
 ```
 
 Open the printed address, e.g. `http://192.168.1.50:8080`, from another computer and enter the token.
@@ -139,7 +139,7 @@ journalctl -u ollama-studio-web -f
 ```
 
 The unit assumes the code is in `/opt/ollamastudio` and uses port `8080`, listening on `127.0.0.1`. To expose
-the app on the network, uncomment `OLLAMA_STUDIO_HOST=0.0.0.0` and `OLLAMA_STUDIO_TOKEN=…` in the unit.
+the app on the network, uncomment `OLLAMA_STUDIO_HOST=0.0.0.0` and `OLLAMA_STUDIO_TOKEN=…` in the unit, and set `OLLAMA_STUDIO_ALLOWED_HOSTS` to the LAN hostname or IP address clients use.
 
 ### Configuration (environment variables)
 
@@ -153,6 +153,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | --- | --- | --- |
 | `OLLAMA_STUDIO_HOST` | `127.0.0.1` | Listen address. `0.0.0.0` exposes the app on the network and then always requires a token. |
 | `OLLAMA_STUDIO_PORT` | `8080` | Web app port. |
+| `OLLAMA_STUDIO_ALLOWED_HOSTS` | *(loopback only)* | Comma-separated hostnames or IP addresses clients use to reach the app. Add LAN names or addresses when listening on the network. |
 | `OLLAMA_STUDIO_TOKEN` | *(empty)* | Access token. One is generated automatically when the app listens on the network without one. |
 | `OLLAMA_STUDIO_NO_AUTH` | *(off)* | `1` turns off the token check entirely. Use it only on a trusted, isolated network. |
 | `OLLAMA_STUDIO_MAX_BODY` | `67108864` | Maximum request body size in bytes. |
