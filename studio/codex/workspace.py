@@ -24,6 +24,8 @@ CODE_SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
                   ".idea", ".vscode", "dist", "build", ".mypy_cache"}
 
 _PROTECTED_DIRS = {".git"}
+# Filer som får git att tolka arbetsytans rot som ett bart repo (Issue #148).
+_BARE_REPO_NAMES = {"head", "config", "packed-refs", "objects", "refs"}
 
 
 def _ws_guard_write(full):
@@ -35,6 +37,8 @@ def _ws_guard_write(full):
     parts = [p.lower().rstrip(". ") for p in rel.replace("\\", "/").split("/")]
     if any(p in _PROTECTED_DIRS for p in parts):
         raise ValueError("Skrivning i .git/ är inte tillåten")
+    if parts and parts[0] in _BARE_REPO_NAMES and not os.path.lexists(os.path.join(root, ".git")):
+        raise ValueError("Skrivningen skulle göra arbetsytan till ett git-repo och är inte tillåten")
 
 
 def ws_resolve(rel):

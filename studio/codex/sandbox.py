@@ -104,15 +104,16 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
     # -v: montera lokal arbetsyta
     # -w /workspace: arbetskatalog i containern
     # --rm: städa upp containern efter körning
-    # Hardening: cap resources and block privilege escalation. Network and
-    # capabilities are left intact on purpose so that security-testing tools
-    # (nmap raw sockets etc.) still work; isolate further per deployment if the
-    # sandbox is only used for building/running untrusted code.
+    # Hardening: cap resources, block privilege escalation, drop all
+    # capabilities and run as the host user so the container cannot write
+    # root-owned files or reach host git through .git (Issue #125). Network is
+    # left on by default; see code_sandbox_isolate_network.
     cname = "ostudio-" + uuid.uuid4().hex[:12]
     cmd = [
         "docker", "run", "--rm", "-i",
         "--name", cname,
         "--security-opt", "no-new-privileges",
+        "--cap-drop", "ALL",
         "--pids-limit", "512",
         "--memory", "2g", "--memory-swap", "2g",
         "--cpus", "2",
@@ -120,10 +121,17 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
     # Opt-in full nätisolering (se inställningen). AV som default så nmap m.fl. funkar.
     if setting_bool("code_sandbox_isolate_network"):
         cmd += ["--network", "none"]
+    if hasattr(os, "getuid"):
+        cmd += ["--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
     cmd += [
         "-v", f"{abs_cwd}:/workspace",
         "-w", "/workspace",
     ]
+    # .git skrivskyddat: kod i containern får inte plantera hooks/fsmonitor som
+    # host-gitkommandon sedan kör (Issue #125).
+    git_dir = os.path.join(abs_cwd, ".git")
+    if os.path.lexists(git_dir):
+        cmd += ["-v", f"{git_dir}:/workspace/.git:ro"]
 
     # Skicka med ofarliga miljövariabler vid behov
     if env:
