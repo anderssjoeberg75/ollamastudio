@@ -529,7 +529,13 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             sec_mode = data.get("sec_mode")
             if not proj:
                 return self._send_json({"error": "project saknas"}, 400)
-            project_target_set(proj, srv, tok, sec_mode=sec_mode)
+            if data.get("delete") is True:
+                project_target_set(proj, "", None, clear_token=True)
+            else:
+                if not isinstance(tok, str):
+                    tok = None
+                project_target_set(proj, srv, tok or None, sec_mode=sec_mode,
+                                   clear_token=data.get("clear_token") is True)
             return self._send_json({"ok": True, "targets": project_targets_list()})
 
         if path == "/api/harness/start":

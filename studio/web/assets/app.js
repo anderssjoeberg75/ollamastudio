@@ -2228,7 +2228,9 @@ async function saveProjectTarget(){
     const r = await api('/api/gitlab/targets', {
       method: 'POST',
       headers: headers(true),
-      body: JSON.stringify({project: project, prod_server: server, prod_token: token})
+      // Tom token = oförändrad; rensning kräver kryssrutan (Issue #153).
+      body: JSON.stringify({project: project, prod_server: server, prod_token: token,
+                            clear_token: !!(document.getElementById('stSecProjClearToken')||{}).checked})
     });
     const d = await r.json();
     if(!d.ok) throw new Error(d.error || 'could not save target server');
@@ -2243,7 +2245,7 @@ async function deleteProjectTarget(project){
     const r = await api('/api/gitlab/targets', {
       method: 'POST',
       headers: headers(true),
-      body: JSON.stringify({project: project, prod_server: '', prod_token: ''})
+      body: JSON.stringify({project: project, delete: true})
     });
     const d = await r.json();
     if(!d.ok) throw new Error(d.error || 'could not delete');

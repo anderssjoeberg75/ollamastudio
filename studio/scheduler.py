@@ -349,6 +349,10 @@ def schedule_save(job_data):
 
     prod_server = (job_data.get("prod_server") or "").strip()
     prod_token_input = job_data.get("prod_token")
+    # Tomt tokenfält i formuläret betyder "oförändrad", aldrig "rensa" (Issue #153).
+    if not isinstance(prod_token_input, str) or not prod_token_input.strip():
+        prod_token_input = None
+    pt_mode_stored = bool(config.project_target_get(project).get("sec_mode")) if project else False
 
     # Om ingen prod_server eller sec_mode angavs i jobbet, kolla om det finns sparat för projektet i project_targets
     if not prod_server or not sec_mode:
@@ -423,8 +427,10 @@ def schedule_save(job_data):
         sec_mode = "safe"
 
     # Spara även till centrala project_targets
-    if prod_server or prod_token or sec_mode:
-        config.project_target_set(project, prod_server, prod_token, sec_mode=sec_mode)
+    # Ett schema får aldrig radera projektets token eller sänka dess sparade läge (Issue #153).
+    if prod_server or prod_token:
+        config.project_target_set(project, prod_server, prod_token or None,
+                                  sec_mode=None if pt_mode_stored else sec_mode)
 
     with _settings_lock:
         conn = sqlite3.connect(config.DB_PATH)

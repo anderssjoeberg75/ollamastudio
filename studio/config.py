@@ -629,8 +629,11 @@ def project_target_get(project):
             conn.close()
 
 
-def project_target_set(project, prod_server="", prod_token=None, sec_mode=None):
-    """Sparar eller tar bort produktionsserver och säkerhetsläge för ett projekt."""
+def project_target_set(project, prod_server="", prod_token=None, sec_mode=None, clear_token=False):
+    """Sparar eller tar bort produktionsserver och säkerhetsläge för ett projekt.
+
+    prod_token None eller "" betyder oförändrad (samma konvention som settings_set);
+    rensning sker bara med clear_token=True (Issue #153). sec_mode None = oförändrat."""
     proj = (project or "").strip()
     if not proj:
         return False
@@ -651,8 +654,12 @@ def project_target_set(project, prod_server="", prod_token=None, sec_mode=None):
             existing_server = (row[2] if row and len(row) > 2 else "") or ""
 
             server = (prod_server or "").strip()
-            # None = behåll befintlig token, "" = rensa, sträng = ny token
-            if prod_token is None:
+            # None/"" = behåll befintlig token (om samma origin), sträng = ny token
+            if isinstance(prod_token, str) and not prod_token.strip():
+                prod_token = None
+            if clear_token:
+                token_to_save = ""
+            elif prod_token is None:
                 new_origin = _credential_origin(server)
                 token_to_save = existing_token if new_origin is not None and _credential_origin(existing_server) == new_origin else ""
             else:

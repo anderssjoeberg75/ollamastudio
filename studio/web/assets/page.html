@@ -811,7 +811,8 @@
                 <label>Repository<select id="stSecProjSelect"><option value="">Loading repositories…</option></select></label>
                 <label>Production server<input type="text" id="stSecProjServer" placeholder="https://prod.example.com"></label>
               </div>
-              <label>Production token<input type="password" id="stSecProjToken" autocomplete="off" placeholder="(optional)"></label>
+              <label>Production token<input type="password" id="stSecProjToken" autocomplete="off" placeholder="(leave empty to keep the saved token)"></label>
+              <label class="st-check"><input type="checkbox" id="stSecProjClearToken"> Clear saved token</label>
               <div class="st-row">
                 <button class="btn small" type="button" onclick="saveProjectTarget()">Save project server</button>
               </div>
