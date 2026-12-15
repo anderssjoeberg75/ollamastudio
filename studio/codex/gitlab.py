@@ -3,6 +3,7 @@
 Stödjer såväl privata/egna GitLab-instanser (t.ex. gitlab.andrix.se) som gitlab.com.
 Hämtade repon hamnar under OLLAMA_STUDIO_REPOS_DIR, en undermapp per repo.
 """
+import hashlib
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from .github import (code_repos_root, local_repo_state, local_repos,
 from studio.logging_util import get_logger as _get_logger
 _log = _get_logger(__name__)
 
-_repos_cache = {"at": 0, "items": []}
+_repos_cache = {"at": 0, "items": [], "key": None}
 _repos_lock = threading.Lock()
 
 
@@ -77,7 +78,7 @@ def parse_gitlab_target(target):
     return scheme, host, slug, clean_url
 
 
-def gitlab_list_repos(limit=100, ttl=120):
+def gitlab_list_repos(limit=200, ttl=120, force=False):
     """Hämtar repon användaren har tillgång till på GitLab.
 
     Returnerar (lista, felmeddelande).
@@ -86,26 +87,40 @@ def gitlab_list_repos(limit=100, ttl=120):
     if not token:
         return [], "Ingen GitLab-token angiven (⚙ Inställningar)"
 
+    base = gitlab_base_url()
+    limit = max(0, int(limit))
+    if not limit:
+        return [], None
+    cache_key = (base, hashlib.sha256(token.encode()).hexdigest(), limit)
     with _repos_lock:
-        if _repos_cache["items"] and (time.time() - _repos_cache["at"]) < ttl:
+        if not force and _repos_cache.get("key") == cache_key and (time.time() - _repos_cache["at"]) < ttl:
             return _repos_cache["items"], None
 
-    api = gitlab_api_url()
-    url = (api + "/projects?membership=true&per_page=%d&order_by=last_activity_at"
-           % max(1, min(100, limit)))
-    req = urllib.request.Request(url, headers={
-        "PRIVATE-TOKEN": token,
-        "Accept": "application/json",
-        "User-Agent": "OllamaStudio"
-    })
+    data = []
+    page = 1
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        while len(data) < limit:
+            url = (base + "/api/v4/projects?membership=true&per_page=%d&order_by=last_activity_at&page=%d"
+                   % (min(100, limit), page))
+            req = urllib.request.Request(url, headers={
+                "PRIVATE-TOKEN": token,
+                "Accept": "application/json",
+                "User-Agent": "OllamaStudio"
+            })
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                batch = json.loads(resp.read().decode("utf-8", errors="replace"))
+                next_page = resp.headers.get("X-Next-Page", "")
+            if not isinstance(batch, list):
+                break
+            data.extend(batch[:limit - len(data)])
+            if not next_page or not str(next_page).isdigit() or int(next_page) <= page:
+                break
+            page = int(next_page)
     except urllib.error.HTTPError as e:
         detail = "kontrollera att din GitLab-token har rättigheter (read_api eller api)" if e.code in (401, 403) else ""
         return [], "GitLab svarade %d%s" % (e.code, (" – " + detail) if detail else "")
     except Exception as e:
-        return [], "Kunde inte nå GitLab (%s): %s" % (gitlab_base_url(), e)
+        return [], "Kunde inte nå GitLab (%s): %s" % (base, e)
 
     items = []
     for p in data if isinstance(data, list) else []:
@@ -123,7 +138,7 @@ def gitlab_list_repos(limit=100, ttl=120):
         })
 
     with _repos_lock:
-        _repos_cache.update({"at": time.time(), "items": items})
+        _repos_cache.update({"at": time.time(), "items": items, "key": cache_key})
     return items, None
 
 
