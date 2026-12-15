@@ -1,4 +1,5 @@
 """Malformed model fields must not abort validation of other candidates."""
+import os
 import unittest
 from unittest.mock import patch
 
@@ -41,7 +42,11 @@ class MalformedCandidateTests(unittest.TestCase):
         import tempfile
         from contextlib import ExitStack
 
-        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = os.path.realpath(tmp)
+            # Harness targets must live inside a configured root.
+            stack.enter_context(patch("studio.config.code_workspace_root", return_value=root))
+            stack.enter_context(patch("studio.codex.github.code_repos_root", return_value=None))
             runner = VulnerabilityHarnessRunner(run_id="chain-error", project="local", target_dir=root,
                                                 use_skills=False)
             stack.enter_context(patch("studio.harness.engine.sqlite3.connect"))
