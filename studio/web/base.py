@@ -149,6 +149,24 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
 
+    def send_response(self, *args, **kwargs):
+        self._response_started = True
+        return super().send_response(*args, **kwargs)
+
+    def _guarded(self, handler):
+        """Kör en request-hanterare; ett oväntat fel blir 500 JSON i stället för en bruten
+        anslutning med stacktrace (Issue #145)."""
+        self._response_started = False
+        try:
+            return handler()
+        except Exception:
+            _log.exception("unhandled error for %s", getattr(self, "path", "?"))
+            if not getattr(self, "_response_started", False):
+                try:
+                    self._send_json({"error": "internal error"}, 500)
+                except Exception:
+                    _log.debug("could not send 500", exc_info=True)
+
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
         self.send_response(status)
@@ -260,3 +278,10 @@ class BaseHandler(BaseHTTPRequestHandler):
                                      method="POST",
                                      headers={"Content-Type": "application/json"})
         return urllib.request.urlopen(req, timeout=300)
+
+
+def _s(data, key, default=""):
+    """Ett strängfält ur en JSON-kropp, strippat. Icke-strängar (tal, listor, objekt)
+    blir default – de får aldrig nå .strip() och krascha hanteraren (Issue #145)."""
+    v = data.get(key) if isinstance(data, dict) else None
+    return v.strip() if isinstance(v, str) else default

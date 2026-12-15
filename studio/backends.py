@@ -53,7 +53,8 @@ def backend_url(label):
     Byter något ut backend-uppsättningen – ett test, eller en omkonfigurering –
     ska det slå igenom här också, inte bara där listan råkar läsas direkt."""
     g = globals()
-    b = g["BACKEND_BY_LABEL"].get(label) if label else None
+    # Bara strängar slås upp – en lista/ett objekt från JSON är ohashbart (Issue #145).
+    b = g["BACKEND_BY_LABEL"].get(label) if isinstance(label, str) and label else None
     return (b or g["PRIMARY"])["url"]
 
 

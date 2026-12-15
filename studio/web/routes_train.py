@@ -4,7 +4,7 @@ Startar och följer träningskörningar, och hanterar dataset på disk."""
 import json
 import os
 
-from .base import BaseHandler
+from .base import BaseHandler, _s
 from studio import backends as _backends
 from studio.config import (
     APP_DIR, hf_token, prefs_set, soup_binary, train_resolve,
@@ -118,8 +118,8 @@ class TrainRoutes(BaseHandler):
 
     def _train_dataset(self, data):
         """Skapa, spara eller granska en datafil i träningsmappen."""
-        action = (data.get("action") or "").strip()
-        name = (data.get("name") or "").strip()
+        action = _s(data, "action")
+        name = _s(data, "name")
         if action == "demo":
             name = name or "exempeldata.jsonl"
             text = TRAIN.demo_jsonl()
