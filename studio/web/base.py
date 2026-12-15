@@ -67,6 +67,10 @@ def _is_allowed_host(host_str):
 class BaseHandler(BaseHTTPRequestHandler):
     """Grundplattan för HTTP-hanteraren."""
 
+    def end_headers(self):
+        self.send_header("X-Ollama-Studio", "1")
+        super().end_headers()
+
     timeout = 30
 
     # Tystare loggning
