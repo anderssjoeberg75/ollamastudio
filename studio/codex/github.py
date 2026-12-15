@@ -373,7 +373,7 @@ def github_create_issue(title, description="", labels=None, project_slug=None):
     if not token:
         return False, "Ingen GitHub-token angiven (⚙ Inställningar)"
 
-    slug = (project_slug or "").strip()
+    slug = _normalize_gh_slug(project_slug)
     if not slug:
         owner, repo = git_remote_slug()
         if owner and repo:
@@ -381,7 +381,7 @@ def github_create_issue(title, description="", labels=None, project_slug=None):
     if not slug:
         return False, "Hittar inte GitHub-repo (origin måste peka på ett GitHub-repo)"
 
-    if "/" not in slug:
+    if not _SLUG_RE.match(slug):
         return False, f"Ogiltigt GitHub-repo format: {slug}"
 
     owner, repo = slug.split("/", 1)

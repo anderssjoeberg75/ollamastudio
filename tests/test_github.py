@@ -527,6 +527,23 @@ class CreatePrTests(_SettingsTestCase):
 
 
 class IssueApiTests(_SettingsTestCase):
+    def test_create_issue_normalizes_repo_urls(self):
+        for project in ("https://github.com/octo/demo",
+                        "git@github.com:octo/demo.git", "octo/demo"):
+            with self.subTest(project=project), mock.patch.object(
+                    gh.urllib.request, "urlopen", return_value=_http_response({})) as uo:
+                ok, _ = gh.github_create_issue("T", project_slug=project)
+                self.assertTrue(ok)
+                self.assertEqual(uo.call_args[0][0].full_url,
+                                 "https://api.github.com/repos/octo/demo/issues")
+
+    def test_create_issue_rejects_invalid_slug_without_network(self):
+        with mock.patch.object(gh.urllib.request, "urlopen") as uo:
+            ok, message = gh.github_create_issue("T", project_slug="../../x")
+        self.assertFalse(ok)
+        self.assertIn("Ogiltigt", message)
+        uo.assert_not_called()
+
     def test_create_issue_splits_comma_labels(self):
         with mock.patch.object(gh.urllib.request, "urlopen",
                                return_value=_http_response({"html_url": "u"})) as uo:
