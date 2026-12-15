@@ -36,7 +36,7 @@ from studio.codex.commands import (
     code_run_allowlist, code_run_enabled, run_command)
 from studio.codex.github import (
     code_repos_root, github_create_pr, github_fetch_repo, github_list_repos,
-    github_list_issues, local_repos, remove_local_repo)
+    github_list_issues, local_repos, remove_local_repo, repo_dir_name)
 from studio.codex.gitlab import (
     gitlab_create_mr, gitlab_fetch_repo, gitlab_list_repos)
 from studio.codex.gitops import (
