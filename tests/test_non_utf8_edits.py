@@ -67,3 +67,28 @@ class NonUtf8EditTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UndoPerRootTests(unittest.TestCase):
+    """Ångra får aldrig skriva en post från en annan arbetsyta (Issue #145, punkt 2)."""
+
+    def test_undo_from_other_root_leaves_file_untouched(self):
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            for root, text in ((a, "A original\n"), (b, "B content\n")):
+                with open(os.path.join(root, "README.md"), "w") as f:
+                    f.write(text)
+            workspace.undo_clear()
+            self.addCleanup(workspace.undo_clear)
+            with patch.object(workspace, "code_workspace_root", return_value=a):
+                workspace.ws_write_file("README.md", "A changed\n")
+            with patch.object(workspace, "code_workspace_root", return_value=b):
+                self.assertEqual(workspace.undo_available("README.md"), 0)
+                ok, _ = workspace.undo_file("README.md")
+            self.assertFalse(ok)
+            with open(os.path.join(b, "README.md")) as f:
+                self.assertEqual(f.read(), "B content\n")
+            with patch.object(workspace, "code_workspace_root", return_value=a):
+                ok, _ = workspace.undo_file("README.md")
+            self.assertTrue(ok)
+            with open(os.path.join(a, "README.md")) as f:
+                self.assertEqual(f.read(), "A original\n")
