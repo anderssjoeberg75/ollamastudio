@@ -362,7 +362,8 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
     def http_open(self, req):
-        return self.do_open(_PinnedHTTPConnection, req)
+        connection = http.client.HTTPConnection if req.has_proxy() or getattr(req, "_tunnel_host", None) else _PinnedHTTPConnection
+        return self.do_open(connection, req)
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
@@ -372,16 +373,14 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         kw = {"context": self._context}
         if getattr(self, "_check_hostname", None) is not None:
             kw["check_hostname"] = self._check_hostname
-        return self.do_open(_PinnedHTTPSConnection, req, **kw)
+        connection = http.client.HTTPSConnection if req.has_proxy() or getattr(req, "_tunnel_host", None) else _PinnedHTTPSConnection
+        return self.do_open(connection, req, **kw)
 
 
 def _build_fetch_opener(scheme):
-    """Opener för sidhämtning. Utan proxy: fäst anslutningen vid en validerad IP
-    (stänger DNS-rebinding). Med proxy: låt proxyn sköta utgående trafik."""
-    if urllib.request.getproxies().get((scheme or "").lower()):
-        return urllib.request.build_opener(_SafeRedirect)
+    """Use configured proxies while pinning direct requests on every redirect."""
     return urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
+        urllib.request.ProxyHandler(),
         _PinnedHTTPHandler(), _PinnedHTTPSHandler(), _SafeRedirect)
 
 
