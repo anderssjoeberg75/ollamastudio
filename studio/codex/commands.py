@@ -116,12 +116,13 @@ def run_command(cmd, force=False):
     """Kör ett kommando i arbetsytan. Returnerar (ok, text).
 
     `force` hoppar över allowlisten – används bara när användaren uttryckligen
-    godkänt kommandot i rutan, eller kör i läget "fria händer". Skyddet som ALLTID
+    godkänt kommandot i rutan, eller kör i läget "fria händer". Det hoppar aldrig
+    över `code_run_enabled()`. Skyddet som ALLTID
     gäller: ingen shell, ingen kedjning, kör i arbetsytan, timeout och utskriftstak."""
     root = code_workspace_root()
     if not root:
         return False, "Ingen Codex-arbetsyta är konfigurerad"
-    if not code_run_enabled() and not force:
+    if not code_run_enabled():
         return False, "Command execution is disabled (enable it under ⚙ Settings)"
     if not force and not code_run_allowed(cmd):
         return False, ("The command is not allowed by the allowlist. Allowed prefixes: "

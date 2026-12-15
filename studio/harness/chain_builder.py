@@ -5,6 +5,8 @@ Mappar enskilda sårbarhetsfynd till attacker-primitiver (capabilities)
 och bygger A -> B -> Terminal Impact exploateringskedjor.
 """
 
+import json
+
 from typing import List, Dict, Any, Optional
 
 # Kända capability-transformationer (Output från A -> Input till B)
@@ -121,6 +123,14 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 tgt["is_chained"] = True
 
                 chain_id = f"CHAIN-{len(chains)+1}"
+                refs = []
+                seen_refs = set()
+                for ref in (src.get("framework_refs") or []) + (tgt.get("framework_refs") or []):
+                    key = json.dumps(ref, sort_keys=True)
+                    if key not in seen_refs:
+                        seen_refs.add(key)
+                        refs.append(ref)
+
                 chain_finding = {
                     "id": chain_id,
                     "title": f"[EXPLOIT CHAIN] {rule['combined_impact']}",
@@ -151,7 +161,7 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                     ),
                     "chain_links": [src.get("id"), tgt.get("id")],
                     "is_chained": True,
-                    "framework_refs": list(set((src.get("framework_refs") or []) + (tgt.get("framework_refs") or [])))
+                    "framework_refs": refs
                 }
                 chains.append(chain_finding)
 

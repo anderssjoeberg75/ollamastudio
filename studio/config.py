@@ -160,7 +160,7 @@ SETTINGS_SPEC = {
     # kod helt utan nätverk.
     "code_sandbox_isolate_network": ("OLLAMA_STUDIO_CODE_SANDBOX_NO_NET", "0", "bool", False),
     # MCP-server för att styra Ollama Studio via Model Context Protocol
-    "mcp_enabled":          ("OLLAMA_STUDIO_MCP", "1", "bool", False),
+    "mcp_enabled":          ("OLLAMA_STUDIO_MCP", "0", "bool", False),
     # Stöd för llama-server (llama.cpp)
     "llama_url":            ("LLAMA_URL", "", "str", False),
     "backend_type":         ("OLLAMA_STUDIO_BACKEND_TYPE", "auto", "str", False),
@@ -286,6 +286,16 @@ def setting_str(key):
     return (setting_raw(key) or "").strip()
 
 
+def _credential_origin(value):
+    """Identify the scheme, host and port to which a credential is bound."""
+    try:
+        parsed = urllib.parse.urlsplit((value or "").strip())
+        scheme = parsed.scheme.lower()
+        return scheme, (parsed.hostname or "").lower(), parsed.port or {"http": 80, "https": 443}.get(scheme)
+    except ValueError:
+        return None
+
+
 def settings_set(values):
     """Skriv inställningar till databasen. Okända nycklar ignoreras.
     Hemlighet: '' = lämna oförändrad, None = rensa (återgå till env/standard)."""
@@ -296,19 +306,26 @@ def settings_set(values):
     secret_bound_urls = {
         "gitlab_url": "gitlab_token",
         "mem0_base_url": "mem0_api_key",
+        "sec_target_url": "sec_target_token",
     }
+    forced_clear = set()
     for url_key, secret_key in secret_bound_urls.items():
         if url_key in updates:
-            old_host = (urllib.parse.urlparse(setting_str(url_key)).hostname or "").lower()
-            new_host = (urllib.parse.urlparse(str(updates[url_key])).hostname or "").lower()
-            if old_host != new_host and not updates.get(secret_key):
-                to_del.append(secret_key)
+            old_origin = _credential_origin(setting_str(url_key))
+            new_origin = _credential_origin(str(updates[url_key] or ""))
+            supplied = updates.get(secret_key)
+            if (new_origin is None or old_origin != new_origin) and not (isinstance(supplied, str) and supplied.strip()):
+                # An explicit empty value also masks credentials from the environment.
+                to_set[secret_key] = ""
+                forced_clear.add(secret_key)
 
     for key, val in updates.items():
         if key not in SETTINGS_SPEC:
             continue
         _env, _default, typ, secret = SETTINGS_SPEC[key]
         if secret:
+            if key in forced_clear:
+                continue
             if val is None:
                 to_del.append(key)              # rensa
             elif isinstance(val, str) and val.strip():
@@ -625,15 +642,17 @@ def project_target_set(project, prod_server="", prod_token=None, sec_mode=None):
             if "sec_mode" not in cols:
                 conn.execute("ALTER TABLE project_targets ADD COLUMN sec_mode TEXT DEFAULT ''")
 
-            cur = conn.execute("SELECT prod_token, sec_mode FROM project_targets WHERE project = ?", (proj,))
+            cur = conn.execute("SELECT prod_token, sec_mode, prod_server FROM project_targets WHERE project = ?", (proj,))
             row = cur.fetchone()
             existing_token = row[0] if row else ""
             existing_mode = (row[1] if row and len(row) > 1 else "") or ""
+            existing_server = (row[2] if row and len(row) > 2 else "") or ""
 
             server = (prod_server or "").strip()
             # None = behåll befintlig token, "" = rensa, sträng = ny token
             if prod_token is None:
-                token_to_save = existing_token
+                new_origin = _credential_origin(server)
+                token_to_save = existing_token if new_origin is not None and _credential_origin(existing_server) == new_origin else ""
             else:
                 token_to_save = prod_token.strip()
 

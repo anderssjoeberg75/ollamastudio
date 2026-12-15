@@ -56,9 +56,15 @@ class ChatRoutes(BaseHandler):
                 except Exception:
                     _log.debug("ignored exception", exc_info=True)
                     continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("error"):
+                    self._emit({"error": str(obj["error"])})
+                    return
                 if obj.get("done"):
                     last_done = obj
-                chunk = (obj.get("message") or {}).get("content") or ""
+                msg = obj.get("message")
+                chunk = (msg.get("content") if isinstance(msg, dict) else "") or ""
                 if not chunk:
                     continue
                 full1 += chunk
@@ -139,9 +145,15 @@ class ChatRoutes(BaseHandler):
                 except Exception:
                     _log.debug("ignored exception", exc_info=True)
                     continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("error"):
+                    self._emit({"error": str(obj["error"])})
+                    return
                 if obj.get("done"):
                     done2 = obj
-                c = (obj.get("message") or {}).get("content") or ""
+                msg = obj.get("message")
+                c = (msg.get("content") if isinstance(msg, dict) else "") or ""
                 if c:
                     self._emit_content(c)
         except (BrokenPipeError, ConnectionResetError):

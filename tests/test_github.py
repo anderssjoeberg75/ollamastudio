@@ -223,6 +223,43 @@ class ListReposTests(_SettingsTestCase):
         self.assertIn("Kunde inte nå GitHub", err)
 
 
+class ResolveRepoDirTests(_SettingsTestCase):
+    """Issue #139: repo_dir_name måste vara importerad i server.py."""
+
+    def test_uncloned_repo_returns_none_without_name_error(self):
+        import studio.web.server as srv
+        with (mock.patch.object(srv, "local_repos", return_value=[]),
+              mock.patch.object(srv, "code_repos_root", return_value=self.repos_root)):
+            self.assertIsNone(srv._resolve_repo_dir("octo/cat"))
+
+    def test_tree_route_reports_not_cloned_for_unknown_repo(self):
+        import http.client
+        from http.server import HTTPServer
+        import threading
+        import studio.web.server as srv
+
+        httpd = HTTPServer(("127.0.0.1", 0), srv.Handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        try:
+            with (mock.patch.object(srv, "local_repos", return_value=[]),
+                  mock.patch.object(srv, "code_repos_root", return_value=self.repos_root),
+                  mock.patch.object(srv, "code_toggle_on", return_value=True),
+                  mock.patch.object(srv, "TOKEN", ""),
+                  mock.patch("studio.web.base.TOKEN", "")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/api/github/tree?repo=octo/cat")
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertFalse(body["cloned"])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class FakeGit:
     """Ersätter gitops._git: spelar in anrop och svarar enligt en tabell."""
 
@@ -490,6 +527,23 @@ class CreatePrTests(_SettingsTestCase):
 
 
 class IssueApiTests(_SettingsTestCase):
+    def test_create_issue_normalizes_repo_urls(self):
+        for project in ("https://github.com/octo/demo",
+                        "git@github.com:octo/demo.git", "octo/demo"):
+            with self.subTest(project=project), mock.patch.object(
+                    gh.urllib.request, "urlopen", return_value=_http_response({})) as uo:
+                ok, _ = gh.github_create_issue("T", project_slug=project)
+                self.assertTrue(ok)
+                self.assertEqual(uo.call_args[0][0].full_url,
+                                 "https://api.github.com/repos/octo/demo/issues")
+
+    def test_create_issue_rejects_invalid_slug_without_network(self):
+        with mock.patch.object(gh.urllib.request, "urlopen") as uo:
+            ok, message = gh.github_create_issue("T", project_slug="../../x")
+        self.assertFalse(ok)
+        self.assertIn("Ogiltigt", message)
+        uo.assert_not_called()
+
     def test_create_issue_splits_comma_labels(self):
         with mock.patch.object(gh.urllib.request, "urlopen",
                                return_value=_http_response({"html_url": "u"})) as uo:
@@ -528,6 +582,21 @@ class IssueApiTests(_SettingsTestCase):
         urls = [c[0][0].full_url for c in uo.call_args_list]
         self.assertIn("state=all", urls[0])
         self.assertIn("page=2", urls[1])
+
+    def test_list_issues_keeps_page_size_when_filtering_pull_requests(self):
+        from urllib.parse import parse_qs, urlparse
+
+        rows = [{"number": i, **({"pull_request": {}} if i <= 10 else {})}
+                for i in range(1, 251)]
+
+        def page(req, **kwargs):
+            query = parse_qs(urlparse(req.full_url).query)
+            size, number = int(query["per_page"][0]), int(query["page"][0])
+            return _http_response(rows[(number - 1) * size:number * size])
+
+        with mock.patch.object(gh.urllib.request, "urlopen", side_effect=page):
+            issues = gh.github_list_issues("o/r", max_items=200)
+        self.assertEqual([item["iid"] for item in issues], list(range(11, 211)))
 
     def test_list_issues_respects_max_items(self):
         page = [{"number": i} for i in range(5)]

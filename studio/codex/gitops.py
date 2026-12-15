@@ -49,15 +49,17 @@ def git_current_branch():
     return out if rc == 0 else ""
 
 
-def git_remote_info():
+def git_remote_info(push=False):
     """Information om origin-URL: provider, host, slug, owner, repo, scheme."""
-    rc, url, _ = _git(["remote", "get-url", "origin"])
+    args = ["remote", "get-url"] + (["--push"] if push else []) + ["origin"]
+    rc, url, _ = _git(args)
     if rc != 0 or not url:
         return None
     url = url.strip()
     scheme = "https"
     host = ""
     path = ""
+    port = None
 
     m_ssh = re.match(r"^git@([^:]+):(.+?)(?:\.git)?/?$", url)
     if m_ssh:
@@ -65,19 +67,16 @@ def git_remote_info():
         path = m_ssh.group(2)
         scheme = "ssh"
     else:
-        m_http = re.match(r"^(https?)://(?:[^@]+@)?([^/]+)/(.+?)(?:\.git)?/?$", url)
-        if m_http:
-            scheme = m_http.group(1)
-            host = m_http.group(2)
-            path = m_http.group(3)
-        else:
-            parts = url.split("://", 1)
-            if len(parts) == 2:
-                scheme = parts[0]
-                rest = parts[1]
-                host, _, path = rest.partition("/")
-                if path.endswith(".git"):
-                    path = path[:-4]
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            scheme = parsed.scheme.lower()
+            host = parsed.hostname or ""
+            port = parsed.port
+            path = parsed.path.lstrip("/")
+            if path.endswith(".git"):
+                path = path[:-4]
+        except ValueError:
+            return None
 
     path = path.strip("/")
     parts = path.split("/")
@@ -86,14 +85,19 @@ def git_remote_info():
 
     gl_url = (setting_str("gitlab_url") or "").lower()
     gl_host = ""
+    gl_port = None
+    gl_scheme = ""
     if gl_url:
-        gl_host = urllib.parse.urlparse(gl_url).netloc or gl_url.replace("http://", "").replace("https://", "").split("/")[0]
+        parsed_gl = urllib.parse.urlparse(gl_url)
+        gl_host = parsed_gl.hostname or gl_url.replace("http://", "").replace("https://", "").split("/")[0]
+        gl_port = parsed_gl.port
+        gl_scheme = parsed_gl.scheme
 
     provider = "git"
     h_low = host.lower()
-    if h_low == "github.com":
+    if h_low == "github.com" and port in (None, 443):
         provider = "github"
-    elif gl_host and gl_host == h_low:
+    elif gl_host and gl_host == h_low and (scheme == "ssh" or (scheme == gl_scheme and port == gl_port)):
         provider = "gitlab"
 
     return {
@@ -101,6 +105,9 @@ def git_remote_info():
         "provider": provider,
         "scheme": scheme,
         "host": host,
+        "port": port,
+        "gitlab_scheme": gl_scheme,
+        "gitlab_port": gl_port,
         "slug": path,
         "owner": owner,
         "repo": repo,
@@ -181,7 +188,7 @@ def git_commit_all(message):
     return True, (out or "commit ok")
 
 
-def git_auth_env(token, provider="gitlab"):
+def git_auth_env(token, provider="gitlab", scope=None):
     """Skapar miljövariabler för Git-autentisering via extraHeader.
     Undviker att token exponeras i URL, processargument (ps) eller sparas i .git/config."""
     if not token:
@@ -202,7 +209,7 @@ def git_auth_env(token, provider="gitlab"):
         ]
     env = {"GIT_CONFIG_COUNT": str(len(headers))}
     for idx, hdr in enumerate(headers):
-        env["GIT_CONFIG_KEY_%d" % idx] = "http.extraHeader"
+        env["GIT_CONFIG_KEY_%d" % idx] = "http.%s.extraHeader" % scope if scope else "http.extraHeader"
         env["GIT_CONFIG_VALUE_%d" % idx] = hdr
     return env
 
@@ -220,22 +227,36 @@ def git_push(branch=None):
     if not branch:
         return False, "No branch to push"
     info = git_remote_info()
+    push_info = git_remote_info(push=True)
     provider = info.get("provider") if info else ""
     token = ""
     extra_env = None
+    destination = "origin"
 
-    if provider == "gitlab":
-        token = setting_str("gitlab_token")
+    if provider in ("github", "gitlab"):
+        if (not push_info or push_info.get("host", "").lower() != info.get("host", "").lower()
+                or push_info.get("port") != info.get("port")):
+            return False, "Push remote host does not match the configured origin"
+        slug = info.get("slug", "")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", slug) or any(
+                part in (".", "..") for part in slug.split("/")):
+            return False, "Invalid remote repository path"
+        scheme = "https" if provider == "github" else (info.get("gitlab_scheme") if info.get("scheme") == "ssh" else info.get("scheme"))
+        if scheme not in ("http", "https"):
+            return False, "Unsupported remote URL scheme"
+        host = info["host"]
+        if ":" in host:
+            host = f"[{host}]"
+        port = info.get("gitlab_port") if info.get("scheme") == "ssh" and provider == "gitlab" else info.get("port")
+        if port:
+            host = f"{host}:{port}"
+        destination = f"{scheme}://{host}/{slug}.git"
+        token = setting_str("github_token" if provider == "github" else "gitlab_token")
         if token:
-            extra_env = git_auth_env(token, "gitlab")
-    elif provider == "github":
-        token = setting_str("github_token")
-        if token:
-            extra_env = git_auth_env(token, "github")
+            extra_env = git_auth_env(token, provider, scope=f"{scheme}://{host}/")
 
-    rc, out, err = _git(["push", "-u", "origin", "HEAD:refs/heads/" + branch],
+    rc, out, err = _git(["push", "-u", destination, "HEAD:refs/heads/" + branch],
                         timeout=120, extra_env=extra_env)
-    import re
     # Maskera känd token och generiska embedded credentials i URL:er (user:pass@host)
     def _sanitize(text):
         if not text:

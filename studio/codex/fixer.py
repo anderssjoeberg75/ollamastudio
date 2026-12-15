@@ -11,7 +11,7 @@ Automatisk åtgärd och djupgående testverifiering av GitHub/GitLab-issues:
    - Gitleaks (hemligheter)
 5. Vid godkända tester:
    - Kommenterar på GitHub-issuet med testbevis och commit/patch-detaljer
-   - Stänger issuet automatiskt på GitHub
+   - Lämnar issuet öppet för granskning av den lokala ändringen
 """
 
 import json
@@ -28,7 +28,7 @@ import uuid
 from .. import config
 from ..config import _settings_lock, setting_str
 from ..logging_util import get_logger
-from .github import github_close_issue, github_comment_issue, github_fetch_repo, github_list_issues
+from .github import github_comment_issue, github_fetch_repo, github_list_issues
 from .testing import run_project_tests
 
 log = get_logger("ollamastudio.issue_fixer")
@@ -230,10 +230,11 @@ class IssueFixerRunner(threading.Thread):
                     if match:
                         updated_code = match.group(1)
                     else:
-                        updated_code = raw_text.strip()
+                        self._log("Model response contained no fenced code block; no patch applied.")
             except Exception as e:
                 self._log(f"OmniRoute request failed: {e}")
 
+            patched = False
             if full_path and updated_code and len(updated_code) > 20:
                 # Kontrollera igen och skriv med O_NOFOLLOW
                 safe_write = _safe_repo_path(repo_dir, target_file)
@@ -242,6 +243,7 @@ class IssueFixerRunner(threading.Thread):
                     fd = os.open(safe_write, flags)
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
                         fh.write(updated_code)
+                    patched = updated_code != original_code
                     self._log(f"Patch applied to {target_file} ({len(updated_code)} bytes).")
                 else:
                     self._log("Rejected writing to untrusted or external file path.")
@@ -344,7 +346,6 @@ class IssueFixerRunner(threading.Thread):
             self.stage = "closing_issue"
             self.progress = 90
 
-            patched = bool(full_path and updated_code and updated_code != original_code)
             comment_body = (
                 f"### 🛡️ Automated Issue Fix & Verification Report\n\n"
                 f"Ollama Studio fix processing in workspace `{self.repo}`:\n\n"
@@ -355,19 +356,12 @@ class IssueFixerRunner(threading.Thread):
             )
 
             if patched and passed_tests:
-                comment_body += "\nAll security and regression checks passed. Closing issue."
-                github_comment_issue(self.issue_number, comment_body, project_slug=self.repo)
-                ok_close, msg_close = github_close_issue(self.issue_number, project_slug=self.repo)
-                if ok_close:
-                    self._log(f"GitHub Issue #{self.issue_number} successfully closed on GitHub!")
-                else:
-                    self._log(f"Note on GitHub issue closing: {msg_close}")
-                self.status = "completed"
+                comment_body += "\nThe patch is local and needs review before it can be shared. Keeping the issue open."
             else:
                 comment_body += "\n⚠️ Checks or patch not fully passed. Keeping issue open for human review."
-                github_comment_issue(self.issue_number, comment_body, project_slug=self.repo)
-                self.status = "needs_review"
-                self._log(f"Issue #{self.issue_number} marked as needs_review (patched={patched}, tests_passed={passed_tests}).")
+            github_comment_issue(self.issue_number, comment_body, project_slug=self.repo)
+            self.status = "needs_review"
+            self._log(f"Issue #{self.issue_number} marked as needs_review (patched={patched}, tests_passed={passed_tests}).")
 
             self.stage = "done"
             self.progress = 100

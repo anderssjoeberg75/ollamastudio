@@ -163,7 +163,7 @@ class TestSchedulerAutoFix(unittest.TestCase):
             self.assertEqual(resolved, 1)
             self.assertEqual(len(errors), 0)
             mock_commit.assert_called_once()
-            mock_close.assert_called_once_with(42, project_slug="my/test-project")
+            mock_close.assert_called_once_with(42, project_slug="my/test-project", provider="")
             mock_push.assert_called()
 
     @patch("studio.scheduler.setting_str", return_value="dummy_token")
@@ -176,6 +176,7 @@ class TestSchedulerAutoFix(unittest.TestCase):
         with patch("studio.codex.router.antigravity_available", return_value=True):
             ok, summary, sec, pny = run_headless_audit(
                 project="my/sectest-project",
+                provider="github",
                 run_security=True,
                 run_ponytail=True,
             )

@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -41,33 +42,51 @@ from .codex.protocol import (
 from studio.logging_util import get_logger as _get_logger
 _log = _get_logger(__name__)
 
-def _create_repo_issue(title, description="", labels=None, project_slug=None):
-    slug = (project_slug or "").strip().lower()
-    is_github = ("github.com" in slug) or (setting_str("github_token") and "/" in slug and not slug.startswith("http://") and not slug.startswith("https://"))
-    if is_github and setting_str("github_token"):
+def _provider_for(project, provider=""):
+    """Resolve a repository provider without guessing when credentials are ambiguous."""
+    provider = (provider or "").strip().lower()
+    if provider and provider not in ("github", "gitlab"):
+        raise ValueError("Invalid repository provider")
+    project = (project or "").strip()
+    host = ""
+    if "://" in project:
+        host = (urllib.parse.urlsplit(project).hostname or "").lower()
+    elif project.startswith("git@") and ":" in project:
+        host = project[4:].split(":", 1)[0].lower()
+    gitlab_host = (urllib.parse.urlsplit(setting_str("gitlab_url") or "").hostname or "").lower()
+    host_provider = "github" if host == "github.com" else "gitlab" if host and host == gitlab_host else ""
+    if host and (not host_provider or (provider and provider != host_provider)):
+        raise ValueError("Repository provider does not match the configured host")
+    if provider or host_provider:
+        return provider or host_provider
+    github, gitlab = bool(setting_str("github_token")), bool(setting_str("gitlab_token"))
+    if github != gitlab:
+        return "github" if github else "gitlab"
+    raise ValueError("Repository provider is ambiguous; select GitHub or GitLab")
+
+
+def _create_repo_issue(title, description="", labels=None, project_slug=None, provider=""):
+    if _provider_for(project_slug, provider) == "github":
         return github_create_issue(title, description=description, labels=labels, project_slug=project_slug)
     return gitlab_create_issue(title, description=description, labels=labels, project_slug=project_slug)
 
-def _close_repo_issue(issue_iid, project_slug=None):
-    slug = (project_slug or "").strip().lower()
-    is_github = ("github.com" in slug) or (setting_str("github_token") and "/" in slug and not slug.startswith("http://") and not slug.startswith("https://"))
-    if is_github and setting_str("github_token"):
+
+def _close_repo_issue(issue_iid, project_slug=None, provider=""):
+    if _provider_for(project_slug, provider) == "github":
         return github_close_issue(issue_iid, project_slug=project_slug)
     from .codex.gitlab import gitlab_close_issue
     return gitlab_close_issue(issue_iid, project_slug=project_slug)
 
-def _comment_repo_issue(issue_iid, note, project_slug=None):
-    slug = (project_slug or "").strip().lower()
-    is_github = ("github.com" in slug) or (setting_str("github_token") and "/" in slug and not slug.startswith("http://") and not slug.startswith("https://"))
-    if is_github and setting_str("github_token"):
+
+def _comment_repo_issue(issue_iid, note, project_slug=None, provider=""):
+    if _provider_for(project_slug, provider) == "github":
         return github_comment_issue(issue_iid, note, project_slug=project_slug)
     from .codex.gitlab import gitlab_comment_issue
     return gitlab_comment_issue(issue_iid, note, project_slug=project_slug)
 
-def _list_repo_issues(project_slug=None, state="opened"):
-    slug = (project_slug or "").strip().lower()
-    is_github = ("github.com" in slug) or (setting_str("github_token") and "/" in slug and not slug.startswith("http://") and not slug.startswith("https://"))
-    if is_github and setting_str("github_token"):
+
+def _list_repo_issues(project_slug=None, state="opened", provider=""):
+    if _provider_for(project_slug, provider) == "github":
         gh_state = "open" if state in ("opened", "open") else "all"
         return github_list_issues(project_slug=project_slug, state=gh_state)
     from .codex.gitlab import gitlab_list_issues
@@ -79,8 +98,11 @@ _scheduler_started = False
 _scheduler_lock = threading.Lock()
 
 
-def compute_next_run(interval_hours, run_time="", from_time=None):
+def compute_next_run(interval_hours, run_time="", from_time=None, anchor=None):
     """Beräknar unix-timestamp för nästa schemalagda körning.
+
+    Med `anchor` behålls intervallet från föregående schemalagda tid.
+    Missade intervall hoppas över och en framtida tid behålls vid manuell körning.
 
     Om `run_time` anges (t.ex. '02:00' eller '23:30'):
     - Beräknas nästa körning till det klockslaget.
@@ -91,6 +113,11 @@ def compute_next_run(interval_hours, run_time="", from_time=None):
     now = datetime.datetime.fromtimestamp(base_ts)
     run_time = (run_time or "").strip()
     interval = max(1, int(interval_hours or 24))
+    if anchor is not None and anchor > 0:
+        if anchor > base_ts:
+            return anchor
+        step = interval * 3600
+        return anchor + (int((base_ts - anchor) // step) + 1) * step
     if run_time:
         try:
             parts = run_time.split(":")
@@ -157,6 +184,8 @@ def scheduler_db_init():
                 conn.execute("ALTER TABLE schedules ADD COLUMN sec_mode TEXT DEFAULT 'safe'")
             if "run_resolve" not in existing_cols:
                 conn.execute("ALTER TABLE schedules ADD COLUMN run_resolve INTEGER DEFAULT 0")
+            if "provider" not in existing_cols:
+                conn.execute("ALTER TABLE schedules ADD COLUMN provider TEXT DEFAULT ''")
             conn.commit()
         finally:
             conn.close()
@@ -172,7 +201,7 @@ def schedule_list():
         try:
             cur = conn.execute(
                 "SELECT id, project, branch, run_security, run_ponytail, "
-                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve "
+                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider "
                 "FROM schedules ORDER BY project ASC"
             )
             for row in cur.fetchall():
@@ -196,6 +225,7 @@ def schedule_list():
                     "run_test": bool(row[13]) if (len(row) > 13 and row[13] is not None) else True,
                     "sec_mode": (row[14] if len(row) > 14 and row[14] else "safe") or "safe",
                     "run_resolve": bool(row[15]) if (len(row) > 15 and row[15] is not None) else False,
+                    "provider": row[16] or "",
                     "running": is_running,
                 })
         finally:
@@ -211,7 +241,7 @@ def schedule_get(job_id):
         try:
             cur = conn.execute(
                 "SELECT id, project, branch, run_security, run_ponytail, "
-                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve "
+                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider "
                 "FROM schedules WHERE id = ?", (job_id,)
             )
             row = cur.fetchone()
@@ -236,6 +266,7 @@ def schedule_get(job_id):
                 "run_test": bool(row[13]) if (len(row) > 13 and row[13] is not None) else True,
                 "sec_mode": (row[14] if len(row) > 14 and row[14] else "safe") or "safe",
                 "run_resolve": bool(row[15]) if (len(row) > 15 and row[15] is not None) else False,
+                "provider": row[16] or "",
                 "running": is_running,
             }
         finally:
@@ -247,6 +278,9 @@ def schedule_save(job_data):
     scheduler_db_init()
     job_id = (job_data.get("id") or "").strip() or uuid.uuid4().hex[:10]
     project = (job_data.get("project") or "").strip()
+    provider = (job_data.get("provider") or "").strip().lower()
+    if provider and provider not in ("github", "gitlab"):
+        raise ValueError("Invalid repository provider")
     branch = (job_data.get("branch") or "").strip()
     run_security = 1 if job_data.get("run_security", True) else 0
     run_ponytail = 1 if job_data.get("run_ponytail", True) else 0
@@ -274,6 +308,8 @@ def schedule_save(job_data):
     now = time.time()
     existing = schedule_get(job_id)
     if existing:
+        if "provider" not in job_data:
+            provider = existing.get("provider", "")
         if not project:
             project = existing.get("project", "")
         if "branch" not in job_data:
@@ -340,8 +376,8 @@ def schedule_save(job_data):
         try:
             conn.execute(
                 "INSERT INTO schedules(id, project, branch, run_security, run_ponytail, "
-                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve) "
-                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
                 "ON CONFLICT(id) DO UPDATE SET "
                 "project=excluded.project, branch=excluded.branch, "
                 "run_security=excluded.run_security, run_ponytail=excluded.run_ponytail, "
@@ -349,9 +385,9 @@ def schedule_save(job_data):
                 "interval_hours=excluded.interval_hours, next_run=excluded.next_run, "
                 "enabled=excluded.enabled, last_status=excluded.last_status, "
                 "prod_server=excluded.prod_server, prod_token=excluded.prod_token, "
-                "run_time=excluded.run_time, sec_mode=excluded.sec_mode",
+                "run_time=excluded.run_time, sec_mode=excluded.sec_mode, provider=excluded.provider",
                 (job_id, project, branch, run_security, run_ponytail,
-                 interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve)
+                 interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider)
             )
             conn.commit()
         finally:
@@ -570,7 +606,7 @@ PONYTAIL_AUDIT_PROMPT = (
 )
 
 
-def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False):
+def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False, provider=""):
     """Kör ett granskningsvarv i bakgrunden och returnerar (antal_issues, felmeddelande)."""
     mode = "auto_edit"
     sys_prompt = agent_system_prompt(mode)
@@ -696,7 +732,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                 title = args.get("title") or args.get("titel") or ""
                 desc = args.get("description") or args.get("desc") or ""
                 labels = args.get("labels") or "security"
-                ok, res = _create_repo_issue(title, desc, labels=labels, project_slug=project_slug)
+                ok, res = _create_repo_issue(title, desc, labels=labels, project_slug=project_slug, provider=provider)
                 if ok:
                     ctx.issues_created = getattr(ctx, "issues_created", 0) + 1
                 result = ("OK: Skapade issue %s" if ok else "FEL: %s") % res
@@ -731,7 +767,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
             for f in findings:
                 ok, res = _create_repo_issue(
                     f["title"], f["description"],
-                    labels=f.get("labels"), project_slug=project_slug
+                    labels=f.get("labels"), project_slug=project_slug, provider=provider
                 )
                 if ok:
                     ctx.issues_created = getattr(ctx, "issues_created", 0) + 1
@@ -742,12 +778,12 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
     return getattr(ctx, "issues_created", 0), getattr(ctx, "last_error", None)
 
 
-def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None):
+def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, provider=""):
     """Hämtar öppna issues (fynd) för projektet, väljer optimal modell och åtgärdar dem."""
     from .codex.router import select_best_model_for_task
     from .codex.gitops import git_commit_all, git_diff_text, git_push
 
-    issues = _list_repo_issues(project_slug=project_slug, state="opened")
+    issues = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider)
     if not issues:
         return 0, []
 
@@ -820,7 +856,7 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None):
         )
 
         pass_res = _run_single_headless_pass(
-            fix_prompt, chosen_model, project_slug, base_url=base, return_full_text=True
+            fix_prompt, chosen_model, project_slug, base_url=base, return_full_text=True, provider=provider
         )
         if len(pass_res) >= 3:
             _, fix_err, resp_text = pass_res[0], pass_res[1], pass_res[2]
@@ -841,7 +877,7 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None):
             )
             ok_commit, _ = git_commit_all(commit_msg)
             if ok_commit:
-                _close_repo_issue(iid, project_slug=project_slug)
+                _close_repo_issue(iid, project_slug=project_slug, provider=provider)
                 ok_push, push_err = git_push()
                 resolved_count += 1
                 if status_cb:
@@ -853,9 +889,9 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None):
                 _comment_repo_issue(
                     iid,
                     f"Automatisk verifiering (modell {chosen_model}): Detta fynd är redan åtgärdat eller överflödigt i källkoden. Stänger issue.",
-                    project_slug=project_slug
+                    project_slug=project_slug, provider=provider
                 )
-                _close_repo_issue(iid, project_slug=project_slug)
+                _close_repo_issue(iid, project_slug=project_slug, provider=provider)
                 resolved_count += 1
                 if status_cb:
                     status_cb("Fynd #%s redan åtgärdat i koden – stängt i repot." % iid)
@@ -880,7 +916,7 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None):
 
 
 def run_headless_audit(project, branch="", run_security=True, run_ponytail=True,
-                       status_cb=None, prod_server="", prod_token="", sec_mode="safe", run_resolve=False, **_kwargs):
+                       status_cb=None, prod_server="", prod_token="", sec_mode="safe", run_resolve=False, provider="", **_kwargs):
     """Kör hela granskningen mot ett valt repo (GitHub eller GitLab) och sparar fynden som Issues.
 
     Modellval:
@@ -892,6 +928,10 @@ def run_headless_audit(project, branch="", run_security=True, run_ponytail=True,
     if not token_gh and not token_gl:
         return False, "Ingen GitHub- eller GitLab-token konfigurerad under ⚙ Inställningar", 0, 0
 
+    try:
+        provider = _provider_for(project, provider)
+    except ValueError as e:
+        return False, str(e), 0, 0
     base_url = backends.select_optimal_backend()
     sec_model = _get_best_model_for_task("security", text="Säkerhetsgranskning SAST", labels="security", base_url=base_url)
     pny_model = _get_best_model_for_task("ponytail", text="Ponytail förenkling", labels="ponytail", base_url=base_url)
@@ -920,7 +960,7 @@ def run_headless_audit(project, branch="", run_security=True, run_ponytail=True,
         ),
     }
 
-    is_github = ("github.com" in project.lower()) or (setting_str("github_token") and "/" in project and not project.startswith("http://") and not project.startswith("https://"))
+    is_github = provider == "github"
     provider_name = "GitHub" if is_github else "GitLab"
     if status_cb:
         status_cb("Optimal hårdvara (%s) vald. Modeller: (%s, %s). Hämtar %s från %s..."
@@ -947,21 +987,21 @@ def run_headless_audit(project, branch="", run_security=True, run_ponytail=True,
                 sec_prompt = SECURITY_AUDIT_PROMPT + "\n\n" + mode_instructions.get(mode, mode_instructions["safe"])
                 if status_cb:
                     status_cb("Kör säkerhetsgranskning (kod/SAST, läge: %s) mot %s (%s på %s)..." % (mode, project, sec_model, base_url))
-                sec_count, sec_err = _run_single_headless_pass(sec_prompt, sec_model, project, base_url=base_url)
+                sec_count, sec_err = _run_single_headless_pass(sec_prompt, sec_model, project, base_url=base_url, provider=provider)
                 if sec_err:
                     errors.append("Säkerhetsgranskning: " + sec_err)
 
             if run_ponytail:
                 if status_cb:
                     status_cb("Kör ponytail-audit mot %s (%s på %s)..." % (project, pny_model, base_url))
-                pny_count, pny_err = _run_single_headless_pass(PONYTAIL_AUDIT_PROMPT, pny_model, project, base_url=base_url)
+                pny_count, pny_err = _run_single_headless_pass(PONYTAIL_AUDIT_PROMPT, pny_model, project, base_url=base_url, provider=provider)
                 if pny_err:
                     errors.append("Ponytail-audit: " + pny_err)
 
             if run_resolve:
                 if status_cb:
                     status_cb("Hämtar öppna fynd och kör automatisk åtgärd (Auto-Fix)...")
-                res_count, res_errs = _run_resolve_findings_pass(project, status_cb=status_cb, base_url=base_url)
+                res_count, res_errs = _run_resolve_findings_pass(project, status_cb=status_cb, base_url=base_url, provider=provider)
                 if res_errs:
                     errors.append("Åtgärda fynd: " + "; ".join(res_errs))
     except Exception as e:
@@ -1028,7 +1068,7 @@ def _execute_job(job_id):
 
         interval = max(1, job.get("interval_hours", 24))
         run_time = job.get("run_time", "")
-        next_run = compute_next_run(interval, run_time, from_time=time.time())
+        next_run = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
 
         # Claim tidigt så att next_run flyttas fram även om fel inträffar (Issue #39)
         _update_job_status(job_id, status="Kör granskning…", next_run=next_run)
@@ -1044,6 +1084,7 @@ def _execute_job(job_id):
             prod_token=target_token,
             sec_mode=target_mode,
             run_resolve=job.get("run_resolve", False),
+            provider=job.get("provider", ""),
         )
         finish_str = time.strftime("%Y-%m-%d %H:%M")
         status_text = ("%s (%s)" % (summary, finish_str)) if ok else ("Fel: %s (%s)" % (summary, finish_str))
@@ -1052,7 +1093,7 @@ def _execute_job(job_id):
         finish_str = time.strftime("%Y-%m-%d %H:%M")
         interval = max(1, job.get("interval_hours", 24)) if isinstance(job, dict) else 24
         run_time = job.get("run_time", "") if isinstance(job, dict) else ""
-        next_run = compute_next_run(interval, run_time, from_time=time.time())
+        next_run = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
         _update_job_status(job_id, status="Oväntat fel: %s (%s)" % (e, finish_str), next_run=next_run)
     finally:
         with _running_lock:

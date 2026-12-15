@@ -5,11 +5,10 @@ säkerhetsfynd eller refaktoriseringar har åtgärdats, för att verifiera att
 koden fungerar och att inga regressioner introducerats.
 """
 import os
-import re
-import shlex
 import subprocess
 from ..config import code_workspace_root
-from .commands import safe_env
+from .commands import code_run_enabled, safe_env
+from .sandbox import run_in_sandbox, sandbox_enabled
 from studio.logging_util import get_logger as _get_logger
 _log = _get_logger(__name__)
 
@@ -20,17 +19,6 @@ def find_test_runner(root=None):
     if not workspace or not os.path.isdir(workspace):
         return None, "Ingen giltig arbetsyta"
 
-    repo_name = os.path.basename(workspace.rstrip("/\\"))
-
-    # 1. Python-projekt med pytest
-    python_candidates = [
-        os.path.join(workspace, "venv", "bin", "pytest"),
-        os.path.join(workspace, ".venv", "bin", "pytest"),
-        f"/opt/{repo_name}/venv/bin/pytest",
-        "pytest",
-        "python3 -m pytest",
-    ]
-
     has_pytest_files = False
     tests_dir = os.path.join(workspace, "tests")
     if os.path.isdir(tests_dir):
@@ -40,19 +28,7 @@ def find_test_runner(root=None):
                 break
 
     if has_pytest_files or os.path.exists(os.path.join(workspace, "pytest.ini")) or os.path.exists(os.path.join(workspace, "pyproject.toml")):
-        for cand in python_candidates:
-            if cand.startswith("/"):
-                if os.path.exists(cand) and os.access(cand, os.X_OK):
-                    return [cand, "-q"], "python_pytest"
-            else:
-                try:
-                    toks = shlex.split(cand)
-                    res = subprocess.run([toks[0], "--version"], capture_output=True, text=True, timeout=5)
-                    if res.returncode == 0:
-                        return toks + ["-q"], "python_pytest"
-                except Exception:
-                    _log.debug("ignored exception", exc_info=True)
-                    pass
+        return ["python3", "-m", "pytest", "-q"], "python_pytest"
 
     # 2. Node / NPM-projekt
     package_json = os.path.join(workspace, "package.json")
@@ -74,20 +50,48 @@ def run_project_tests(root=None, timeout=120):
     """Kör projektets tester och returnerar (passed, summary, details).
 
     Returnerar:
-    - passed (bool): True om testerna gick igenom
+    - passed (bool | None): True om testerna gick igenom, None om de inte kördes
     - summary (str): Kortfattat resultat (t.ex. "312 passerade, 0 fel")
     - details (str): De sista raderna ur testkörningsloggen
     """
     workspace = root or code_workspace_root()
     if not workspace:
-        return True, "Ingen aktiv arbetsyta för testverifiering", ""
+        return None, "Ingen aktiv arbetsyta för testverifiering", ""
+    if not code_run_enabled():
+        return None, "Kommandokörning är avstängd", ""
 
     cmd, runner_type = find_test_runner(workspace)
     if not cmd:
-        return True, "Inga automatiserade tester konfigurerade", runner_type
+        return None, "Inga automatiserade tester konfigurerade", runner_type
 
     env = safe_env()
     env["PYTHONPATH"] = f".:{env.get('PYTHONPATH', '')}"
+
+    # Do not resolve executables from the untrusted workspace, including an
+    # activated repository-local virtual environment.
+    root_path = os.path.normcase(os.path.realpath(workspace))
+    def outside_workspace(part):
+        if not os.path.isabs(part):
+            return False
+        path = os.path.normcase(os.path.realpath(part))
+        try:
+            return os.path.commonpath([root_path, path]) != root_path
+        except ValueError:  # Different drives on Windows.
+            return True
+
+    env["PATH"] = os.pathsep.join(
+        part for part in env.get("PATH", os.defpath).split(os.pathsep)
+        if outside_workspace(part)
+    )
+
+    if sandbox_enabled():
+        passed, output = run_in_sandbox(cmd, cwd=workspace, timeout=timeout,
+                                        env=env, allowed_root=workspace)
+        lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
+        return passed, lines[-1] if lines else "", "\n".join(lines[-20:])
+
+    if not env["PATH"]:
+        return False, "Ingen betrodd sökväg för testkommandon", ""
 
     try:
         p = subprocess.run(

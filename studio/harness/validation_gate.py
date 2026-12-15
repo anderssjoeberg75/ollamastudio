@@ -37,6 +37,12 @@ NEVER_SUBMIT_PATTERNS = [
 ]
 
 
+def _poc_text(value):
+    if isinstance(value, (list, tuple)):
+        value = "\n".join(map(str, value))
+    return str(value or "").strip()
+
+
 def check_never_submit(candidate: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
     """Kontrollerar om ett fynd matchar Never-Submit-listan och saknar bevisad kedja.
     
@@ -54,7 +60,7 @@ def check_never_submit(candidate: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
             # (t.ex. open redirect, missing headers, banner disclosure, self-xss)
             if "redirect" in pattern or "headers" in pattern or "banner" in pattern or "self-xss" in pattern:
                 return True, reason
-            poc = candidate.get("poc", "").strip().lower()
+            poc = _poc_text(candidate.get("poc")).lower()
             if not poc or poc in ("n/a", "none") or "theoretical" in text_to_check:
                 return True, reason
 
@@ -116,7 +122,7 @@ def evaluate_7question_gate(candidate: Dict[str, Any], code_context: str = "") -
         return False, "Gate Fail [Q6]: Code is unreachable or dead.", answers
 
     # Q7: Practical PoC feasibility
-    poc = str(candidate.get("poc", "")).strip()
+    poc = _poc_text(candidate.get("poc"))
     answers["Q7_poc_feasible"] = bool(poc and poc.lower() not in ("none", "n/a", "no poc")) or candidate.get("exploitation_feasibility", 1.0) >= 0.4
     if not answers["Q7_poc_feasible"]:
         return False, "Gate Fail [Q7]: Unable to formulate any actionable exploit payload or reproduction step.", answers

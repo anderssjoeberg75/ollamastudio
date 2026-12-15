@@ -184,10 +184,22 @@ class LlamaServerStream:
                         _log.debug("ignored exception", exc_info=True)
                         continue
 
+                    if not isinstance(obj, dict):
+                        continue
+                    if obj.get("error"):
+                        error = obj["error"]
+                        message = error.get("message") if isinstance(error, dict) else error
+                        yield json.dumps({"error": str(message or error), "done": True}).encode("utf-8") + b"\n"
+                        break
+
                     choices = obj.get("choices") or []
                     if choices and isinstance(choices, list):
                         c0 = choices[0]
-                        delta = c0.get("delta") or {}
+                        if not isinstance(c0, dict):
+                            continue
+                        delta = c0.get("delta")
+                        if not isinstance(delta, dict):
+                            delta = {}
                         text = delta.get("content") or ""
                         if text:
                             chunk = json.dumps({

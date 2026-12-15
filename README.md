@@ -119,7 +119,7 @@ web app's port needs to be reachable, not Ollama itself. The web app does **not*
 ```bash
 git clone https://github.com/anderssjoeberg75/ollamastudio.git /opt/ollamastudio
 cd /opt/ollamastudio
-OLLAMA_STUDIO_HOST=0.0.0.0 OLLAMA_STUDIO_TOKEN=my-secret python3 ollama_web.py
+OLLAMA_STUDIO_HOST=0.0.0.0 OLLAMA_STUDIO_ALLOWED_HOSTS=192.168.1.50 OLLAMA_STUDIO_TOKEN=my-secret python3 ollama_web.py
 ```
 
 Open the printed address, e.g. `http://192.168.1.50:8080`, from another computer and enter the token.
@@ -139,7 +139,7 @@ journalctl -u ollama-studio-web -f
 ```
 
 The unit assumes the code is in `/opt/ollamastudio` and uses port `8080`, listening on `127.0.0.1`. To expose
-the app on the network, uncomment `OLLAMA_STUDIO_HOST=0.0.0.0` and `OLLAMA_STUDIO_TOKEN=…` in the unit.
+the app on the network, uncomment `OLLAMA_STUDIO_HOST=0.0.0.0` and `OLLAMA_STUDIO_TOKEN=…` in the unit, and set `OLLAMA_STUDIO_ALLOWED_HOSTS` to the LAN hostname or IP address clients use.
 
 ### Configuration (environment variables)
 
@@ -153,6 +153,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | --- | --- | --- |
 | `OLLAMA_STUDIO_HOST` | `127.0.0.1` | Listen address. `0.0.0.0` exposes the app on the network and then always requires a token. |
 | `OLLAMA_STUDIO_PORT` | `8080` | Web app port. |
+| `OLLAMA_STUDIO_ALLOWED_HOSTS` | *(loopback only)* | Comma-separated hostnames or IP addresses clients use to reach the app. Add LAN names or addresses when listening on the network. |
 | `OLLAMA_STUDIO_TOKEN` | *(empty)* | Access token. One is generated automatically when the app listens on the network without one. |
 | `OLLAMA_STUDIO_NO_AUTH` | *(off)* | `1` turns off the token check entirely. Use it only on a trusted, isolated network. |
 | `OLLAMA_STUDIO_MAX_BODY` | `67108864` | Maximum request body size in bytes. |
@@ -208,7 +209,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_GITLAB_URL` | `http://gitlab.andrix.se` | GitLab server, e.g. `https://gitlab.com`. |
 | `GITLAB_TOKEN` | *(empty)* | GitLab personal access token. |
 | `OLLAMA_STUDIO_GITLAB_BASE` | `main` | Base branch for merge requests. |
-| `OLLAMA_STUDIO_MCP` | `1` | Turns on the MCP endpoint (`/mcp`). |
+| `OLLAMA_STUDIO_MCP` | `0` | Set to `1` to enable the MCP endpoint (`/mcp`). |
 | `OLLAMA_STUDIO_SEC_TARGET`, `OLLAMA_STUDIO_SEC_TOKEN`, `OLLAMA_STUDIO_SEC_MODE` | —, —, `safe` | Target and mode for authorized security testing. |
 
 **Hugging Face & training**
@@ -602,7 +603,7 @@ accepts JSON-RPC. The tools are:
   `codex_git_status`
 - `gitlab_create_issue`
 
-Commands obey the same permissions and sandbox as Codex. Turn the endpoint off with `OLLAMA_STUDIO_MCP=0`.
+The endpoint is off by default. Enable it in settings or with `OLLAMA_STUDIO_MCP=1`. MCP file writes require `auto_edit` or `full` Codex permission; commands require `full` and remain subject to the command allowlist and sandbox.
 
 ---
 

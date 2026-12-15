@@ -1,8 +1,10 @@
 """Backends – en eller flera Ollama-instanser, t.ex. en per GPU.
 
 Sätts med OLLAMA_STUDIO_BACKENDS. Utan den körs en enda backend (OLLAMA_URL)."""
+import ipaddress
 import json
 import os
+import urllib.parse
 import urllib.request
 
 from .config import OLLAMA_URL
@@ -55,6 +57,26 @@ def backend_url(label):
     return (b or g["PRIMARY"])["url"]
 
 
+def _is_self(url):
+    """Identify local addresses served by this Studio instance."""
+    from . import config
+
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        if port != config.LISTEN_PORT:
+            return False
+        if host == "localhost" or host == config.LISTEN_HOST.lower():
+            return True
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+    except (TypeError, ValueError):
+        return False
+
+
 def _backend_is_alive(url, timeout=0.8):
     """Snabb kontroll om en Ollama- eller llama-server-instans svarar på nätverket och stöder generering/chatt."""
     if not url:
@@ -64,6 +86,8 @@ def _backend_is_alive(url, timeout=0.8):
     try:
         req = urllib.request.Request(base + "/api/version")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.headers.get("X-Ollama-Studio") == "1":
+                return False
             if resp.status == 200:
                 return True
     except Exception:
@@ -73,6 +97,8 @@ def _backend_is_alive(url, timeout=0.8):
     try:
         req = urllib.request.Request(base + "/props")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.headers.get("X-Ollama-Studio") == "1":
+                return False
             if resp.status in (200, 204):
                 data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
                 alias = (data.get("model_alias") or "").lower()
@@ -87,6 +113,8 @@ def _backend_is_alive(url, timeout=0.8):
         try:
             req = urllib.request.Request(base + ep)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.headers.get("X-Ollama-Studio") == "1":
+                    return False
                 if resp.status in (200, 204):
                     if ep == "/v1/models":
                         data = json.loads(resp.read().decode("utf-8", "replace") or "{}")
@@ -114,7 +142,7 @@ def select_optimal_backend(preferred_url=None, task=None):
     g = globals()
     backends_list = list(g.get("BACKENDS") or [{"label": "Ollama", "url": OLLAMA_URL, "gpu": None}])
 
-    if preferred_url and _backend_is_alive(preferred_url):
+    if preferred_url and not _is_self(preferred_url) and _backend_is_alive(preferred_url):
         return preferred_url
 
     # Auto-upptäckt: endast om backend_autodiscover är påslaget i inställningar (Issue #32)
@@ -126,11 +154,11 @@ def select_optimal_backend(preferred_url=None, task=None):
             url = b.get("url") or ""
             if ":11434" in url:
                 u_llama = url.replace(":11434", ":8080")
-                if u_llama not in known_urls:
+                if not _is_self(u_llama) and u_llama not in known_urls:
                     expanded.append({"label": "Llama Server", "url": u_llama, "gpu": "0"})
                     known_urls.add(u_llama)
                 u_gpu1 = url.replace(":11434", ":11435")
-                if u_gpu1 not in known_urls:
+                if not _is_self(u_gpu1) and u_gpu1 not in known_urls:
                     expanded.append({"label": "GPU 1", "url": u_gpu1, "gpu": "1"})
                     known_urls.add(u_gpu1)
 
@@ -138,6 +166,8 @@ def select_optimal_backend(preferred_url=None, task=None):
     scored = []
     for b in expanded:
         url = b.get("url") or ""
+        if _is_self(url):
+            continue
         label = (b.get("label") or "").lower()
         gpu = str(b.get("gpu") or "")
         score = 0
@@ -164,5 +194,16 @@ def select_optimal_backend(preferred_url=None, task=None):
         if _backend_is_alive(url):
             return url
 
-    return (g.get("PRIMARY") or {}).get("url") or OLLAMA_URL
+    fallback = (g.get("PRIMARY") or {}).get("url") or OLLAMA_URL
+    if _is_self(fallback):
+        raise ValueError("No backend available: configured backend points to Ollama Studio")
+    try:
+        with urllib.request.urlopen(fallback.rstrip("/") + "/api/version", timeout=0.8) as resp:
+            if resp.headers.get("X-Ollama-Studio") == "1":
+                raise ValueError("No backend available: configured backend points to Ollama Studio")
+    except ValueError:
+        raise
+    except Exception:
+        pass  # Preserve the configured fallback when the server is merely offline.
+    return fallback
 
