@@ -6,9 +6,25 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-import yaml
-
 import soup_train as st
+
+try:                       # PyYAML är valfritt (appen är bara stdlib); CI har det inte.
+    import yaml
+except ImportError:        # pragma: no cover - beror på miljön
+    yaml = None
+
+_BREAKS = ("\n", "\r", "\x85", "\u2028", "\u2029", "\x0b", "\x0c")
+
+
+def top_keys(text):
+    """Toppnivånycklar per rad – en injektion syns som en extra/dubblerad nyckel."""
+    return [ln.split(":", 1)[0] for ln in text.split("\n") if ln and not ln.startswith((" ", "#"))]
+
+
+def assert_no_breakout(tc, text):
+    body = "\n".join(ln for ln in text.split("\n") if not ln.startswith("#"))
+    tc.assertFalse([c for c in _BREAKS[1:] if c in body], "rå radbrytning i YAML")
+    tc.assertEqual(top_keys(text).count("base"), 1)
 
 OK = {"name": "m", "base": "Qwen/Qwen2.5-0.5B-Instruct", "data": "data/x.jsonl", "task": "sft",
       "format": "auto", "epochs": 3, "lr": "2e-5", "max_length": 1024, "quantization": "4bit"}
@@ -22,8 +38,10 @@ class SoupYamlInjectionTests(unittest.TestCase):
                 self.assertTrue(st.validate(form))
                 form = dict(OK, name="x" + sep + "base: attacker/trojan", lr="2e-5" + sep + "base: a/b")
                 self.assertTrue(st.validate(form))
-                doc = yaml.safe_load(st.build_yaml(dict(OK, base="Qwen/Q" + sep + "base: attacker/trojan")))
-                self.assertEqual(doc["base"], "Qwen/Q" + sep + "base: attacker/trojan")
+                text = st.build_yaml(dict(OK, base="Qwen/Q" + sep + "base: attacker/trojan"))
+                assert_no_breakout(self, text)
+                if yaml:
+                    self.assertEqual(yaml.safe_load(text)["base"], "Qwen/Q" + sep + "base: attacker/trojan")
 
     def test_quantization_allowlist(self):
         self.assertTrue(st.validate(dict(OK, quantization="evil")))
@@ -32,12 +50,13 @@ class SoupYamlInjectionTests(unittest.TestCase):
                 self.assertEqual(st.validate(dict(OK, quantization=q)), [])
 
     def test_injected_quantization_cannot_change_keys(self):
-        doc = yaml.safe_load(st.build_yaml(dict(OK, quantization="4bit\x85base: attacker/trojan")))
-        self.assertEqual(doc["base"], OK["base"])
+        text = st.build_yaml(dict(OK, quantization="4bit\x85base: attacker/trojan"))
+        assert_no_breakout(self, text)
+        if yaml:
+            self.assertEqual(yaml.safe_load(text)["base"], OK["base"])
 
     def test_absolute_data_path_is_written_relative(self):
-        doc = yaml.safe_load(st.build_yaml(dict(OK, data="/data/x.jsonl")))
-        self.assertEqual(doc["data"]["train"], "./data/x.jsonl")
+        self.assertIn("  train: ./data/x.jsonl\n", st.build_yaml(dict(OK, data="/data/x.jsonl")))
 
     def test_parent_traversal_refused(self):
         with self.assertRaises(ValueError):
