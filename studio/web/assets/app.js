@@ -220,6 +220,11 @@ function humanDate(s){
   return isNaN(d) ? (''+s).slice(0,10) : d.toLocaleDateString('en-US');
 }
 function esc(s){ return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+// A JS string literal that is safe inside a double-quoted HTML attribute (Issue #122).
+// JSON quotes become &quot;, which the HTML parser decodes back before the JS runs.
+function jsArg(s){ return esc(JSON.stringify(String(s == null ? '' : s))); }
+// Open only absolute http(s) URLs in a new tab.
+function openExternal(u){ if(/^https?:\/\//i.test(String(u||''))) window.open(String(u), '_blank', 'noopener'); }
 
 const TITLES = {models:'My Models', discover:'Discover / Install', chat:'Chat', system:'System / GPU', settings:'Settings', code:'Codex', train:'AI Training', github:'GitHub', harness:'Vulnerability Harness'};
 function showView(v){
@@ -502,7 +507,7 @@ function modelCard(it, index){
     buttons.push('<button class="btn ghost small" onclick="hfToggleQuants('+index+')">Variants</button>');
   buttons.push(done
     ? '<span class="installed">✓ Installed</span>'
-    : '<button class="btn accent" onclick="startPull(\''+esc(it.pull)+'\')">↓ Install</button>');
+    : '<button class="btn accent" onclick="startPull('+jsArg(it.pull)+')">↓ Install</button>');
 
   const bits = [];
   if(it.size) bits.push('Size: '+esc(it.size)+fitLabel(it));
@@ -837,16 +842,16 @@ function renderDataInfo(info){
 /* ---- Step 2: model and method ---- */
 function renderTrainPickers(){
   document.getElementById('trBases').innerHTML = TRAIN_META.bases.map(b=>
-    '<div class="tr-pick" data-base="'+esc(b.id)+'" onclick="trainPickBase(\''+esc(b.id)+'\')">'
+    '<div class="tr-pick" data-base="'+esc(b.id)+'" onclick="trainPickBase('+jsArg(b.id)+')">'
     + '<div class="t">'+esc(b.name)+(b.gated?' <span class="chip" style="background:#3a2f1a;color:var(--amber)">⚠ gated</span>':'')+'</div>'
     + '<div class="d">'+esc(b.note)+'</div>'
     + '<div class="s">'+esc(b.id)+' · '+esc(b.size)+'</div></div>').join('');
   document.getElementById('trTasks').innerHTML = TRAIN_META.tasks.map(t=>
-    '<div class="tr-pick" data-task="'+esc(t.id)+'" onclick="trainPickTask(\''+esc(t.id)+'\')">'
+    '<div class="tr-pick" data-task="'+esc(t.id)+'" onclick="trainPickTask('+jsArg(t.id)+')">'
     + '<div class="t">'+esc(t.name)+'</div><div class="d">'+esc(t.desc)+'</div>'
     + '<div class="s">Data: '+esc(t.data)+'</div></div>').join('');
   document.getElementById('trProfiles').innerHTML = TRAIN_META.profiles.map(p=>
-    '<div class="tr-pick" data-profile="'+esc(p.id)+'" onclick="trainPickProfile(\''+esc(p.id)+'\')">'
+    '<div class="tr-pick" data-profile="'+esc(p.id)+'" onclick="trainPickProfile('+jsArg(p.id)+')">'
     + '<div class="t">'+esc(p.name)+'</div><div class="d">'+esc(p.desc)+'</div>'
     + '<div class="s">'+esc(p.quantization)+(p.stream_layers?' · layer streaming':'')
     + ' · LoRA r='+p.lora_r+' · '+p.max_length+' tokens</div></div>').join('');
@@ -1069,9 +1074,9 @@ function renderTrainRuns(){
     const inOllama = installed.has(r.ollama_name+':latest') || installed.has(r.ollama_name);
     const right = inOllama
       ? '<span class="installed">✓ In Ollama</span>'
-        + '<button class="btn ghost small" onclick="chatWithModel(\''+esc(r.ollama_name)+'\')">💬 Chat</button>'
+        + '<button class="btn ghost small" onclick="chatWithModel('+jsArg(r.ollama_name)+')">💬 Chat</button>'
       : (r.has_model
-          ? '<button class="btn accent small" onclick="trainExport(\''+esc(r.name)+'\')"'
+          ? '<button class="btn accent small" onclick="trainExport('+jsArg(r.name)+')"'
             + (busy?' disabled':'') + '>📦 Add to Ollama</button>'
           : '<span class="meta">No model ready in folder</span>');
     return '<div class="tr-runitem"><div><div class="name">'+esc(r.name)+'</div>'
@@ -1113,7 +1118,7 @@ async function hfToggleQuants(i){
     const dflt = (q.quant === d.default) ? ' <span class="chip">default</span>' : '';
     return '<div class="hf-quant"><span class="q">'+esc(q.quant)+'</span>'
       + '<span class="sz">'+esc(size)+esc(parts)+'</span>'+dflt
-      + '<button class="btn ghost small" onclick="startPull(\''+esc(q.pull)+'\')">↓ Install</button></div>';
+      + '<button class="btn ghost small" onclick="startPull('+jsArg(q.pull)+')">↓ Install</button></div>';
   }).join('');
   box.innerHTML = rows || '<div class="hf-meta">No GGUF files in this repository.</div>';
 }
@@ -1191,7 +1196,7 @@ function showHfSwitch(hf){
   const alts = hf.alternatives || [];
   if(alts.length){
     html += '<br>Other results: ' + alts.map(a =>
-      '<a href="#" onclick="startPull(\''+esc(a.pull)+'\');return false" '
+      '<a href="#" onclick="startPull('+jsArg(a.pull)+');return false" '
       + 'style="color:var(--subtle)">'+esc(a.id)+'</a>').join('  ·  ');
   }
   if(hf.auto) document.getElementById('dlTitle').textContent = 'Downloading  ' + (hf.pull || hf.repo);
@@ -2178,7 +2183,7 @@ function renderProjectTargets(targets){
           <code style="color:var(--accent-hov)">${esc(item.prod_server || '–')}</code>
           ${tokBadge}
         </div>
-        <button class="btn ghost small" type="button" onclick="deleteProjectTarget('${esc(k)}')" style="color:var(--danger);padding:2px 6px;font-size:11px" title="Delete mapping">✕</button>
+        <button class="btn ghost small" type="button" onclick="deleteProjectTarget(${jsArg(k)})" style="color:var(--danger);padding:2px 6px;font-size:11px" title="Delete mapping">✕</button>
       </div>
     `;
   }
@@ -2446,8 +2451,8 @@ async function loadTree(){
     if(pathEl) pathEl.textContent = d.root || '';
     const files = d.files || [];
     if(!files.length){ box.innerHTML = '<div class="hint" style="padding:6px 8px">(empty or no workspace)</div>'; return; }
-    box.innerHTML = files.map(f=>'<div class="f" title="'+esc(f)+'" onclick="askAboutFile(\''
-      + esc(f).replace(/\\/g,"\\\\").replace(/'/g,"\\'")+'\')">'+esc(f)+'</div>').join('');
+    box.innerHTML = files.map(f=>'<div class="f" title="'+esc(f)+'" onclick="askAboutFile('
+      + jsArg(f)+')">'+esc(f)+'</div>').join('');
   }catch(e){ box.innerHTML = '<div class="hint" style="padding:6px 8px">Could not load tree.</div>'; }
 }
 function askAboutFile(path){
@@ -2559,10 +2564,10 @@ function renderAsk(ev){
     '<div class="code-ask'+(ev.danger?' danger':'')+'" id="'+id+'">'
     + '<div class="ah"><span class="what">'+(ev.danger?'⚠ ':'🔐 ')+esc(ev.title||'Permission requested')+'</span>'
     + '<span class="acts">'
-    + '<button class="btn accent small" onclick="answerAsk(\''+id+'\',true,false)">Allow</button>'
-    + '<button class="btn ghost small" onclick="answerAsk(\''+id+'\',true,true)" '
+    + '<button class="btn accent small" onclick="answerAsk('+jsArg(id)+',true,false)">Allow</button>'
+    + '<button class="btn ghost small" onclick="answerAsk('+jsArg(id)+',true,true)" '
     + 'title="Allow for the rest of this run">Allow always</button>'
-    + '<button class="btn ghost small" onclick="answerAsk(\''+id+'\',false,false)">Deny</button>'
+    + '<button class="btn ghost small" onclick="answerAsk('+jsArg(id)+',false,false)">Deny</button>'
     + '</span></div>' + detail + '</div>');
   node._askId = ev.id;
   node.scrollIntoView({block:'nearest'});
@@ -2681,16 +2686,16 @@ function renderEdit(ed){
   const id = 'edit'+(codeEditSeq++);
   let acts, bodyHtml;
   if(ed.local){                                   // lokal mapp i webbläsaren → skriv lokalt
-    acts = '<button class="btn accent small" onclick="applyEditLocal(\''+id+'\')">Apply</button>'
-         + '<button class="btn ghost small" onclick="rejectEdit(\''+id+'\')">Reject</button>';
+    acts = '<button class="btn accent small" onclick="applyEditLocal('+jsArg(id)+')">Apply</button>'
+         + '<button class="btn ghost small" onclick="rejectEdit('+jsArg(id)+')">Reject</button>';
     let d = (!ed.isNew && ed.old!=null && ed.old!==ed.content) ? jsLineDiff(ed.old, ed.content) : null;
     bodyHtml = d ? diffToHtml(d) : esc(ed.content);
   } else if(ed.scratch || !cfg.code_ws){          // ingen arbetsyta → bara kopiera
-    acts = '<button class="btn ghost small" onclick="copyEdit(\''+id+'\')">Copy</button>';
+    acts = '<button class="btn ghost small" onclick="copyEdit('+jsArg(id)+')">Copy</button>';
     bodyHtml = esc(ed.content);
   } else {                                        // server-arbetsyta → skriv på servern
-    acts = '<button class="btn accent small" onclick="applyEdit(\''+id+'\')">Apply</button>'
-         + '<button class="btn ghost small" onclick="rejectEdit(\''+id+'\')">Reject</button>';
+    acts = '<button class="btn accent small" onclick="applyEdit('+jsArg(id)+')">Apply</button>'
+         + '<button class="btn ghost small" onclick="rejectEdit('+jsArg(id)+')">Reject</button>';
     bodyHtml = ed.diff ? diffToHtml(ed.diff) : esc(ed.content);
   }
   const tag = ed.local && ed.isNew ? ' <span class="hint">(new file)</span>' : '';
@@ -2741,8 +2746,8 @@ function appendBatchBar(){
   const barId='batch'+(codeEditSeq++);
   const n = pendingEdits().length;
   codeAppend('<div class="code-batch" id="'+barId+'">'+n+' suggested changes · '
-    +'<button class="btn accent small" onclick="approveAll(\''+barId+'\')">✓ Apply all</button> '
-    +'<button class="btn ghost small" onclick="rejectAll(\''+barId+'\')">✕ Reject all</button></div>');
+    +'<button class="btn accent small" onclick="approveAll('+jsArg(barId)+')">✓ Apply all</button> '
+    +'<button class="btn ghost small" onclick="rejectAll('+jsArg(barId)+')">✕ Reject all</button></div>');
 }
 async function approveAll(barId){
   const bar=document.getElementById(barId); if(bar) bar.remove();
@@ -3061,8 +3066,8 @@ async function loadLocalTree(){
   try{
     const out=[]; await fsWalk(localDir, '', out, 0);
     out.sort();
-    box.innerHTML = out.map(f=>'<div class="f" title="'+esc(f)+'" onclick="askAboutFile(\''
-      + esc(f).replace(/\\/g,"\\\\").replace(/'/g,"\\'")+'\')">'+esc(f)+'</div>').join('')
+    box.innerHTML = out.map(f=>'<div class="f" title="'+esc(f)+'" onclick="askAboutFile('
+      + jsArg(f)+')">'+esc(f)+'</div>').join('')
       || '<div class="hint" style="padding:6px 8px">(empty folder)</div>';
   }catch(e){ box.innerHTML='<div class="hint" style="padding:6px 8px">Could not read folder.</div>'; }
 }
@@ -3634,7 +3639,7 @@ async function loadMemories(){
     if(!mems.length){ list.innerHTML = '<div class="mem-empty">No saved memories yet.</div>'; return; }
     list.innerHTML = mems.map(m=>
       '<div class="mem-item"><span>'+esc(m.text)+'</span>'
-      + (m.id ? '<button title="Delete" onclick="deleteMemory(\''+esc(String(m.id)).replace(/\\/g,"\\\\").replace(/'/g,"\\'")+'\')">✕</button>' : '')
+      + (m.id ? '<button title="Delete" onclick="deleteMemory('+jsArg(m.id)+')">✕</button>' : '')
       + '</div>').join('');
   }catch(e){ list.innerHTML = '<div class="mem-empty">Could not load memory.</div>'; }
 }
@@ -3814,7 +3819,7 @@ async function unloadGpu(index, btn){
 let schPollTimer = null;
 
 function escSch(s){
-  return (s || '').toString().replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  return esc(s == null ? '' : s);
 }
 
 function openScheduleModal(){
@@ -3921,28 +3926,28 @@ async function loadScheduleJobs(){
       const secStyle = secOn
         ? 'background:rgba(124,92,255,0.12);border:1px solid var(--accent);color:var(--accent-hov);font-weight:600'
         : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
-      const secBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature('${escSch(job.id)}', 'run_security', ${!secOn})" title="${secOn ? 'Security audit active — click to disable' : 'Security audit inactive — click to enable'}" style="${secStyle}"><span>🛡</span><span>Security</span></button>`;
+      const secBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_security', ${!secOn})" title="${secOn ? 'Security audit active — click to disable' : 'Security audit inactive — click to enable'}" style="${secStyle}"><span>🛡</span><span>Security</span></button>`;
 
       // Test toggle-knapp
       const penOn = job.run_test !== undefined ? !!job.run_test : true;
       const penStyle = penOn
         ? 'background:rgba(255,180,84,0.12);border:1px solid var(--amber);color:var(--amber);font-weight:600'
         : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
-      const penBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature('${escSch(job.id)}', 'run_test', ${!penOn})" title="${penOn ? 'Security test active — click to disable' : 'Security test inactive — click to enable'}" style="${penStyle}"><span>🎯</span><span>Test</span></button>`;
+      const penBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_test', ${!penOn})" title="${penOn ? 'Security test active — click to disable' : 'Security test inactive — click to enable'}" style="${penStyle}"><span>🎯</span><span>Test</span></button>`;
 
       // Ponytail toggle-knapp
       const pnyOn = !!job.run_ponytail;
       const pnyStyle = pnyOn
         ? 'background:rgba(255,255,255,0.3);border:1px solid var(--border);color:var(--fg);font-weight:600'
         : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
-      const pnyBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature('${escSch(job.id)}', 'run_ponytail', ${!pnyOn})" title="${pnyOn ? 'Ponytail audit active — click to disable' : 'Ponytail audit inactive — click to enable'}" style="${pnyStyle}"><span>✂</span><span>Ponytail</span></button>`;
+      const pnyBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_ponytail', ${!pnyOn})" title="${pnyOn ? 'Ponytail audit active — click to disable' : 'Ponytail audit inactive — click to enable'}" style="${pnyStyle}"><span>✂</span><span>Ponytail</span></button>`;
 
       // Auto-Fix toggle-knapp
       const resOn = !!job.run_resolve;
       const resStyle = resOn
         ? 'background:rgba(59,130,246,0.12);border:1px solid var(--accent);color:var(--accent);font-weight:600'
         : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
-      const resBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature('${escSch(job.id)}', 'run_resolve', ${!resOn})" title="${resOn ? 'Auto-fix findings active — click to disable' : 'Auto-fix findings inactive — click to enable'}" style="${resStyle}"><span>🛠️</span><span>Auto-Fix</span></button>`;
+      const resBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_resolve', ${!resOn})" title="${resOn ? 'Auto-fix findings active — click to disable' : 'Auto-fix findings inactive — click to enable'}" style="${resStyle}"><span>🛠️</span><span>Auto-Fix</span></button>`;
 
       // Säkerhetsläge / Testläge väljare
       let modeBorder = 'var(--accent)';
@@ -3959,7 +3964,7 @@ async function loadScheduleJobs(){
       }
       const secModeBadge = `
         <span style="position:relative;display:inline-flex;align-items:center">
-          <select class="sch-mode-select" onchange="updateScheduleSecMode('${escSch(job.id)}', this.value)"
+          <select class="sch-mode-select" onchange="updateScheduleSecMode(${jsArg(job.id)}, this.value)"
                   title="Security mode: click to select level"
                   style="background:${modeBg};border:1px solid ${modeBorder};color:${modeColor};font-weight:600;outline:none;appearance:none;-webkit-appearance:none">
             <option value="safe" ${job.sec_mode !== 'full' && job.sec_mode !== 'passive' ? 'selected' : ''}>🛡️ Safe mode</option>
@@ -3973,7 +3978,7 @@ async function loadScheduleJobs(){
       let prodBadge = '';
       if(job.prod_server){
         const cleanServer = job.prod_server.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
-        prodBadge = `<span class="sch-prod-badge" style="background:var(--card);border:1px solid var(--border);color:var(--subtle)" title="Production server: ${escSch(job.prod_server)} (click to open)" onclick="window.open('${escSch(job.prod_server)}', '_blank')"><span>🌐</span><span class="sch-prod-text">${escSch(cleanServer)}</span></span>`;
+        prodBadge = `<span class="sch-prod-badge" style="background:var(--card);border:1px solid var(--border);color:var(--subtle)" title="Production server: ${escSch(job.prod_server)} (click to open)" onclick="openExternal(${jsArg(job.prod_server)})"><span>🌐</span><span class="sch-prod-text">${escSch(cleanServer)}</span></span>`;
       }
       const statusColor = job.running ? 'var(--amber)' : (job.last_status && (job.last_status.startsWith('Fel') || job.last_status.startsWith('Error')) ? 'var(--danger)' : 'var(--subtle)');
       const statusIcon = job.running ? '⏳ ' : '';
@@ -3989,13 +3994,13 @@ async function loadScheduleJobs(){
               ${secBadge} ${penBadge} ${pnyBadge} ${resBadge} ${secModeBadge} ${prodBadge}
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
-              <button class="btn accent small" onclick="runScheduleJobNow('${escSch(job.id)}')" ${job.running ? 'disabled' : ''} title="Run audit now">
+              <button class="btn accent small" onclick="runScheduleJobNow(${jsArg(job.id)})" ${job.running ? 'disabled' : ''} title="Run audit now">
                 ${job.running ? '⏳ Running now…' : '▶ Run now'}
               </button>
-              <button class="btn ghost small" onclick="toggleScheduleJob('${escSch(job.id)}', ${!job.enabled})" title="${job.enabled ? 'Pause schedule' : 'Enable schedule'}">
+              <button class="btn ghost small" onclick="toggleScheduleJob(${jsArg(job.id)}, ${!job.enabled})" title="${job.enabled ? 'Pause schedule' : 'Enable schedule'}">
                 ${job.enabled ? '⏸ Pause' : '▶ Enable'}
               </button>
-              <button class="btn ghost small" onclick="deleteScheduleJob('${escSch(job.id)}')" title="Delete this schedule" style="color:var(--danger)">
+              <button class="btn ghost small" onclick="deleteScheduleJob(${jsArg(job.id)})" title="Delete this schedule" style="color:var(--danger)">
                 🗑
               </button>
             </div>
@@ -4004,12 +4009,12 @@ async function loadScheduleJobs(){
             <span>⏱ Interval: <b>every ${job.interval_hours}h</b></span>
             ${job.run_time ? `<span>⏰ Time: <b>${escSch(job.run_time)}</b></span>` : ''}
             <span id="schNextRunWrapper_${escSch(job.id)}" style="display:inline-flex;align-items:center;gap:4px">
-              <span class="sch-cal-btn" onclick="openEditNextRun('${escSch(job.id)}', ${job.next_run})"
+              <span class="sch-cal-btn" onclick="openEditNextRun(${jsArg(job.id)}, ${job.next_run})"
                     title="Click to edit next run time"
                     style="cursor:pointer;padding:1px 4px;border-radius:4px;border:1px solid var(--border);background:var(--card);font-size:12px;display:inline-flex;align-items:center;line-height:1;transition:all .15s"
                     onmouseover="this.style.borderColor='var(--accent)';this.style.transform='scale(1.1)'"
                     onmouseout="this.style.borderColor='var(--border)';this.style.transform='none'">📅</span>
-              <span>Next run: <b style="cursor:pointer;text-decoration:underline dashed var(--border)" onclick="openEditNextRun('${escSch(job.id)}', ${job.next_run})" title="Click calendar icon or time to edit">${nextRunStr}</b></span>
+              <span>Next run: <b style="cursor:pointer;text-decoration:underline dashed var(--border)" onclick="openEditNextRun(${jsArg(job.id)}, ${job.next_run})" title="Click calendar icon or time to edit">${nextRunStr}</b></span>
             </span>
             <span>🕒 Last run: <b>${lastRunStr}</b></span>
             <span>Status: <b style="color:${job.enabled ? 'var(--green)' : 'var(--faint)'}">${job.enabled ? 'Active' : 'Paused'}</b></span>
@@ -4053,10 +4058,10 @@ function openEditNextRun(jobId, currentNextRun){
   wrapper.innerHTML = `
     <span style="display:inline-flex;align-items:center;gap:4px;background:var(--card);padding:2px 6px;border-radius:6px;border:1px solid var(--accent)">
       <span>📅</span>
-      <input type="datetime-local" id="schEditDt_${jobId}" value="${isoVal}"
+      <input type="datetime-local" id="schEditDt_${esc(jobId)}" value="${isoVal}"
              style="background:var(--bg);border:1px solid var(--border);border-radius:4px;color:var(--text);padding:2px 6px;font-size:12px;box-sizing:border-box"
-             onkeydown="if(event.key==='Enter') saveEditedNextRun('${jobId}'); else if(event.key==='Escape') loadScheduleJobs();">
-      <button class="btn accent small" style="padding:2px 8px;font-size:11px" onclick="saveEditedNextRun('${jobId}')" title="Save new time">Save</button>
+             onkeydown="if(event.key==='Enter') saveEditedNextRun(${jsArg(jobId)}); else if(event.key==='Escape') loadScheduleJobs();">
+      <button class="btn accent small" style="padding:2px 8px;font-size:11px" onclick="saveEditedNextRun(${jsArg(jobId)})" title="Save new time">Save</button>
       <button class="btn ghost small" style="padding:2px 6px;font-size:11px" onclick="loadScheduleJobs()" title="Cancel">✕</button>
     </span>
   `;
@@ -4361,7 +4366,7 @@ async function loadGhTree(){
     const r = await api(`/api/github/tree?repo=${encodeURIComponent(slug)}`);
     const d = await r.json();
     if(!d.ok || !d.cloned){
-      box.innerHTML = '<div style="color:var(--fg-muted);font-size:12px;padding:12px;text-align:center">Repository not cloned locally yet.<br><button class="btn small accent" style="margin-top:8px" onclick="cloneOrPullGhRepo(\'' + esc(slug) + '\')"><i class="ph ph-download-simple"></i> Clone to Studio</button></div>';
+      box.innerHTML = '<div style="color:var(--fg-muted);font-size:12px;padding:12px;text-align:center">Repository not cloned locally yet.<br><button class="btn small accent" style="margin-top:8px" onclick="cloneOrPullGhRepo('+jsArg(slug)+')"><i class="ph ph-download-simple"></i> Clone to Studio</button></div>';
       if(pathEl) { pathEl.textContent = 'Remote only (' + slug + ')'; pathEl.title = ''; }
       if(countEl) countEl.textContent = '0 files';
       ghTreeFiles = [];
@@ -4404,7 +4409,7 @@ function filterGhTree(){
     const name = parts.pop();
     const dir = parts.join('/');
     const icon = f.endsWith('.py') ? 'ph-file-py' : (f.endsWith('.js') || f.endsWith('.ts') ? 'ph-file-js' : (f.endsWith('.json') ? 'ph-file-code' : (f.endsWith('.md') ? 'ph-file-text' : 'ph-file')));
-    return `<div class="gh-tree-item" title="${esc(f)}" onclick="openGhFileModal('${esc(slug)}', '${esc(f).replace(/\\/g,"\\\\").replace(/'/g,"\\'")}')" style="display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;cursor:pointer;user-select:none;font-size:11.5px;color:var(--fg);transition:background 0.15s">
+    return `<div class="gh-tree-item" title="${esc(f)}" onclick="openGhFileModal(${jsArg(slug)}, ${jsArg(f)})" style="display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;cursor:pointer;user-select:none;font-size:11.5px;color:var(--fg);transition:background 0.15s">
       <i class="ph ${icon}" style="color:var(--accent);font-size:13px;flex-shrink:0"></i>
       <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1">${dir ? `<span style="color:var(--fg-faint)">${esc(dir)}/</span>` : ''}<strong>${esc(name)}</strong></span>
     </div>`;
@@ -4481,8 +4486,8 @@ function onGhRepoSelectChange(){
 
   if(actionsEl){
     actionsEl.innerHTML = `
-      <button class="btn accent small" onclick="openRepoInCodex('${esc(slug)}')"><i class="ph ph-code"></i> Open in Codex IDE</button>
-      <button class="btn small" onclick="cloneOrPullGhRepo('${esc(slug)}')"><i class="ph ph-download-simple"></i> ${local ? 'Pull latest' : 'Clone to Studio'}</button>
+      <button class="btn accent small" onclick="openRepoInCodex(${jsArg(slug)})"><i class="ph ph-code"></i> Open in Codex IDE</button>
+      <button class="btn small" onclick="cloneOrPullGhRepo(${jsArg(slug)})"><i class="ph ph-download-simple"></i> ${local ? 'Pull latest' : 'Clone to Studio'}</button>
       <a class="btn ghost small" href="https://github.com/${esc(slug)}" target="_blank"><i class="ph ph-arrow-square-out"></i> View on GitHub</a>
     `;
   }
@@ -4901,17 +4906,21 @@ function toggleTrustWrites() {
 function popoutPreview() {
   const iframe = document.getElementById('previewIframe');
   if (iframe && iframe.src && iframe.src !== 'about:blank') {
-    window.open(iframe.src, '_blank');
+    window.open(iframe.src, '_blank', 'noopener');
   } else if (iframe && iframe.srcdoc) {
-    const html = '<meta http-equiv="Content-Security-Policy" content="sandbox allow-scripts allow-forms allow-modals">'
-               + iframe.srcdoc;
+    // A blob: URL inherits the app's origin and meta-CSP sandbox is ignored, so
+    // never put model HTML at the top level: wrap it in an opaque-origin iframe (Issue #149).
+    const html = '<!doctype html><meta charset="utf-8">'
+               + '<style>html,body,iframe{margin:0;border:0;width:100%;height:100%}</style>'
+               + '<iframe sandbox="allow-scripts allow-forms allow-modals" srcdoc="'
+               + esc(iframe.srcdoc) + '"></iframe>';
     const url = URL.createObjectURL(new Blob([html], {type: 'text/html'}));
     window.open(url, '_blank', 'noopener');
     setTimeout(() => URL.revokeObjectURL(url), 60000);
   } else {
     const code = document.getElementById('previewCodePre');
     if (code) {
-      const html = '<meta http-equiv="Content-Security-Policy" content="sandbox">'
+      const html = '<!doctype html><meta charset="utf-8">'
                  + '<pre style="font-family:monospace;padding:16px;">' + esc(code.textContent || '') + '</pre>';
       const url = URL.createObjectURL(new Blob([html], {type: 'text/html'}));
       window.open(url, '_blank', 'noopener');
@@ -5705,7 +5714,7 @@ async function loadHarnessRuns() {
               <div><b style="color:var(--accent)">${run.confirmed_count}</b> confirmed</div>
               <div style="color:var(--fg-subtle)">${run.rejected_count} false positives</div>
             </div>
-            <button class="btn small" onclick="inspectHarnessRun('${esc(run.run_id)}')"><i class="ph ph-file-text"></i> <span>Inspect</span></button>
+            <button class="btn small" onclick="inspectHarnessRun(${jsArg(run.run_id)})"><i class="ph ph-file-text"></i> <span>Inspect</span></button>
           </div>
         </div>
       `;
