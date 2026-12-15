@@ -1935,7 +1935,7 @@ async function loadSettingsForm(){
     }
   }
   set('stGhBase', s.github_base);
-  set('stGlUrl', s.gitlab_url || 'http://gitlab.andrix.se');
+  set('stGlUrl', s.gitlab_url || '');
   set('stGlBase', s.gitlab_base || 'main');
   chk('stRunEnabled', s.code_run_enabled);
   chk('stMcpEnabled', s.mcp_enabled);
@@ -2302,7 +2302,7 @@ function collectSettings(){
     code_enabled: on('stCodeEnabled'),
     code_workspace: val('stCodeWs'),
     github_base: val('stGhBase'),
-    gitlab_url: val('stGlUrl') || 'http://gitlab.andrix.se',
+    gitlab_url: val('stGlUrl') || '',
     gitlab_base: val('stGlBase'),
     code_run_enabled: on('stRunEnabled'),
     mcp_enabled: on('stMcpEnabled'),
@@ -3393,7 +3393,7 @@ function onRepoPick(){
 async function promptCustomRepo(){
   const prov = repoProvider === 'gitlab' ? 'GitLab' : 'GitHub';
   const ex = repoProvider === 'gitlab'
-    ? 'anderssjoeberg75/ollamastudio or http://gitlab.andrix.se/anderssjoeberg75/ollamastudio.git'
+    ? 'group/project or https://gitlab.example.com/group/project.git'
     : 'owner/repo or https://github.com/…';
   const val = prompt('Enter '+prov+' repo (slug or URL):\nExample: '+ex, '');
   if(!val || !val.trim()) return;

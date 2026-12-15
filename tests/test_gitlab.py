@@ -147,10 +147,11 @@ Granskningen klar.
         self.assertEqual(findings[1]["title"], "[PONYTAIL-01] Ta bort oanvänd helper i utils.py")
         self.assertIn("ponytail", findings[1]["labels"])
 
-    def test_gitlab_fetch_repo_switches_origin_url(self):
+    def test_gitlab_fetch_repo_refuses_clone_of_another_repo(self):
+        # Issue #135: en katalog vars origin är ett annat repo pekas inte om.
         import unittest.mock
         from studio.codex.gitlab import gitlab_fetch_repo
-        
+
         calls = []
         def fake_git(args, **kwargs):
             calls.append(args)
@@ -159,16 +160,14 @@ Granskningen klar.
             return (0, "", "")
 
         with unittest.mock.patch("studio.codex.gitlab.git_available", return_value=True), \
-             unittest.mock.patch("studio.codex.gitlab.setting_str", return_value="tok123"), \
              unittest.mock.patch("studio.codex.gitlab.code_repos_root", return_value="/fake/repos"), \
              unittest.mock.patch("os.path.isdir", return_value=True), \
-             unittest.mock.patch("studio.codex.gitlab._git", side_effect=fake_git):
+             unittest.mock.patch("studio.codex.gitlab._git", side_effect=fake_git), \
+             unittest.mock.patch("studio.codex.github._git", side_effect=fake_git):
             ok, msg, path = gitlab_fetch_repo("owner/repo")
-            self.assertTrue(ok)
-            # Verify remote set-url was called with the gitlab clean_url
-            set_url_calls = [c for c in calls if len(c) >= 4 and c[0] == "remote" and c[1] == "set-url"]
-            self.assertTrue(len(set_url_calls) > 0)
-            self.assertEqual(set_url_calls[0][3], "http://gitlab.andrix.se/owner/repo.git")
+        self.assertFalse(ok)
+        self.assertFalse([c for c in calls if c[:2] == ["remote", "set-url"]])
+        self.assertFalse([c for c in calls if c[:1] == ["fetch"]])
 
     def test_gitlab_fetch_repo_delegates_github_url(self):
         import unittest.mock
