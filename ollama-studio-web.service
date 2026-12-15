@@ -1,6 +1,8 @@
 [Unit]
 # systemd-tjänst för Ollama Studio Web.
 # Installera:
+#   sudo useradd --system --home-dir /opt/ollamastudio --shell /usr/sbin/nologin ollama-studio
+#   sudo chown -R ollama-studio: /opt/ollamastudio   (plus arbetsytor och träningsmapp)
 #   sudo cp ollama-studio-web.service /etc/systemd/system/
 #   sudo nano /etc/systemd/system/ollama-studio-web.service   (justera sökväg/port/token)
 #   sudo systemctl daemon-reload
@@ -54,8 +56,17 @@ Environment=TZ=Europe/Stockholm
 # Environment=OLLAMA_STUDIO_TRAIN_DIR=/opt/ollama-studio-training
 # Environment=OLLAMA_STUDIO_SOUP_BIN=/opt/venv/bin/soup
 
-# Kör gärna som en egen användare i stället för root om du vill:
-# User=ollama
+# Kör som en egen, oprivilegierad användare – aldrig som root (issue #120).
+# Användaren måste äga /opt/ollamastudio och de arbetsytor du konfigurerar.
+User=ollama-studio
+Group=ollama-studio
+# Docker-sandlådan för kodkörning kräver att användaren får prata med Docker:
+# SupplementaryGroups=docker
+
+# Härdning: inga nya privilegier, egen /tmp och skrivskyddade systemkataloger.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
 
 [Install]
 WantedBy=multi-user.target

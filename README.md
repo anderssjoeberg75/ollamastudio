@@ -131,6 +131,8 @@ Open the printed address, e.g. `http://192.168.1.50:8080`, from another computer
 ### Run permanently (systemd)
 
 ```bash
+sudo useradd --system --home-dir /opt/ollamastudio --shell /usr/sbin/nologin ollama-studio
+sudo chown -R ollama-studio: /opt/ollamastudio
 sudo cp /opt/ollamastudio/ollama-studio-web.service /etc/systemd/system/
 sudo nano /etc/systemd/system/ollama-studio-web.service   # optional: path, port, host, token
 sudo systemctl daemon-reload
@@ -140,6 +142,10 @@ journalctl -u ollama-studio-web -f
 
 The unit assumes the code is in `/opt/ollamastudio` and uses port `8080`, listening on `127.0.0.1`. To expose
 the app on the network, uncomment `OLLAMA_STUDIO_HOST=0.0.0.0` and `OLLAMA_STUDIO_TOKEN=…` in the unit, and set `OLLAMA_STUDIO_ALLOWED_HOSTS` to the LAN hostname or IP address clients use.
+
+The unit runs as the unprivileged `ollama-studio` user with `NoNewPrivileges`, `PrivateTmp` and
+`ProtectSystem=full`. That user must own the code directory and every workspace or training directory you
+configure. To use the Docker sandbox, uncomment `SupplementaryGroups=docker`.
 
 ### Configuration (environment variables)
 
