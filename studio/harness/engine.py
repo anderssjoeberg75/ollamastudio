@@ -171,6 +171,22 @@ def validate_target_dir(target):
     raise ValueError("target_dir must be an existing directory within the workspace or repositories")
 
 
+def _apply_chains_and_deferred(confirmed):
+    """Bygg kedjor av bekräftade fynd; avvisa därefter fynd med pending_never_submit
+    som inte blev kedjade. Returnerar (bekräftade med kedjor överst, nyss avvisade)."""
+    from .chain_builder import build_exploit_chains
+    chains = build_exploit_chains(confirmed)
+    kept, rejected = [], []
+    for c in confirmed:
+        pending = c.pop("pending_never_submit", None)
+        if pending and not c.get("is_chained"):
+            c["rejection_reason"] = f"Never-Submit Rule Triggered: {pending}"
+            rejected.append(c)
+        else:
+            kept.append(c)
+    return list(chains) + kept, rejected
+
+
 def _open_in_tree(root_dir, rel):
     """Öppna en vanlig fil i det granskade trädet – aldrig via symlänk eller FIFO (Issue #151)."""
     from ..codex.safefs import open_regular_text
@@ -411,17 +427,18 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log("PHASE 5: VVS Adversarial Validation — Calculating AWS formula confidence & generating PoCs...")
             self.confirmed, self.rejected = self._execute_vvs_validation(target_path, self.candidates)
 
-            # Bygg sammansatta exploateringskedjor via Chain Builder (Issue #92)
-            from .chain_builder import build_exploit_chains
+            # Bygg sammansatta exploateringskedjor via Chain Builder (Issue #92) och avvisa
+            # sedan kedjeberoende fynd som inte ingick i någon kedja (Issue #157).
             try:
-                chains = build_exploit_chains(self.confirmed)
+                self.confirmed, late_rejected = _apply_chains_and_deferred(self.confirmed)
             except Exception as e:
                 self._log(f"Exploit chain construction failed: {e}")
-                chains = []
-            if chains:
-                self._log(f"Exploit Chain Builder: Constructed {len(chains)} composite exploit chain(s) from confirmed primitives.")
-                for ch in chains:
-                    self.confirmed.insert(0, ch)  # Placera kedjorna överst
+                late_rejected = []
+            n_chains = len([c for c in self.confirmed if c.get("chain_links")])
+            if n_chains:
+                self._log(f"Exploit Chain Builder: Constructed {n_chains} composite exploit chain(s) from confirmed primitives.")
+            if late_rejected:
+                self.rejected.extend(late_rejected)
 
             # Uppdatera Persistent Security Brain med utfallet (Issue #94)
             c_ids = [c.get("id", "") for c in self.confirmed]
@@ -902,7 +919,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
                 # Never-Submit Filter & 7-Question Validation Gate (Issue #91)
                 from .validation_gate import check_never_submit, evaluate_7question_gate
-                is_ns, ns_reason = check_never_submit(cand)
+                # Kedjeberoende fynd avgörs efter kedjebygget (Issue #157).
+                is_ns, ns_reason = check_never_submit(cand, defer_chainable=True)
                 if is_ns:
                     verdict = "rejected"
                     conf_score = min(conf_score, 0.25)

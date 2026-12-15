@@ -6,6 +6,9 @@ och bygger A -> B -> Terminal Impact exploateringskedjor.
 """
 
 import json
+import re
+
+from .cvss_v31 import base_score
 
 from typing import List, Dict, Any, Optional
 
@@ -17,7 +20,7 @@ CAPABILITY_RULES = [
         "combined_impact": "Account Takeover via OAuth Token Theft",
         "combined_cwe": "CWE-601/CWE-384",
         "combined_severity": "critical",
-        "combined_score": 9.1
+        "combined_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:N"
     },
     {
         "source_vuln": ["ssrf", "dns_ssrf"],
@@ -25,7 +28,7 @@ CAPABILITY_RULES = [
         "combined_impact": "Cloud IAM Compromise or Remote Code Execution via SSRF Pivot",
         "combined_cwe": "CWE-918/CWE-284",
         "combined_severity": "critical",
-        "combined_score": 9.8
+        "combined_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:N"
     },
     {
         "source_vuln": ["path_traversal", "lfi", "file_read"],
@@ -33,7 +36,7 @@ CAPABILITY_RULES = [
         "combined_impact": "Full Infrastructure Compromise via Credential Exfiltration & LFI",
         "combined_cwe": "CWE-22/CWE-552",
         "combined_severity": "critical",
-        "combined_score": 9.6
+        "combined_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:N"
     },
     {
         "source_vuln": ["cors_misconfiguration", "cors_wildcard"],
@@ -41,7 +44,7 @@ CAPABILITY_RULES = [
         "combined_impact": "Cross-Origin Account Data Exfiltration",
         "combined_cwe": "CWE-942/CWE-352",
         "combined_severity": "high",
-        "combined_score": 8.5
+        "combined_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:L/A:N"
     },
     {
         "source_vuln": ["csrf", "missing_anti_csrf"],
@@ -49,7 +52,7 @@ CAPABILITY_RULES = [
         "combined_impact": "Unauthorized Privilege Escalation via Forged State Change",
         "combined_cwe": "CWE-352/CWE-269",
         "combined_severity": "high",
-        "combined_score": 8.8
+        "combined_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N"
     },
     {
         "source_vuln": ["prompt_injection", "llm_injection"],
@@ -57,37 +60,56 @@ CAPABILITY_RULES = [
         "combined_impact": "Arbitrary Tool Execution & Workspace Compromise via Indirect Prompt Injection",
         "combined_cwe": "CWE-77/CWE-20",
         "combined_severity": "critical",
-        "combined_score": 9.3
+        "combined_vector": "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:C/C:H/I:H/A:N"
     }
 ]
 
 
+# CWE-id -> capability. Id:t är entydigt; text används bara som reserv (Issue #157).
+_CWE_CAPABILITY = {
+    "78": "rce", "77": "rce", "94": "rce", "95": "rce",
+    "22": "path_traversal", "23": "path_traversal", "36": "path_traversal", "98": "path_traversal",
+    "918": "ssrf", "601": "open_redirect", "89": "sqli", "352": "csrf", "942": "cors_misconfiguration",
+    "798": "secret_leak", "522": "secret_leak", "312": "secret_leak", "256": "secret_leak",
+    "269": "privilege_escalation", "1427": "prompt_injection",
+}
+
+# Ordgränsregex – aldrig nakna delsträngar som "rce" (reso*urce*) eller "llm" (Issue #157).
+_TEXT_CAPABILITY = [
+    ("open_redirect", r"\bopen[ _-]?redirect|\bunvalidated redirect"),
+    ("ssrf", r"\bssrf\b|server[ -]side request forgery"),
+    ("path_traversal", r"\b(path|directory) traversal\b|\blfi\b|local file inclusion"),
+    ("cors_misconfiguration", r"\bcors\b"),
+    ("csrf", r"\bcsrf\b|cross[ -]site request forgery"),
+    ("prompt_injection", r"\bprompt injection\b|\bllm[ _-]?injection\b"),
+    ("sqli", r"\bsql ?injection\b|\bsqli\b"),
+    ("rce", r"\brce\b|remote code execution|\bcommand injection\b|\bcode injection\b"),
+    ("oauth_leak", r"\b(access|refresh|oauth|bearer|session)[ _-]?tokens?\b"),
+    ("secret_leak", r"\b(hard-?coded|leak(ed|s|age)?|expos(ed|ure)|disclos(ed|ure)|plain-?text)\b.*"
+                    r"\b(secrets?|credentials?|passwords?|api[ _-]?keys?)\b|"
+                    r"\b(secrets?|credentials?|passwords?|api[ _-]?keys?)\b.*"
+                    r"\b(leak(ed|s|age)?|expos(ed|ure)|disclos(ed|ure)|hard-?coded)\b"),
+    ("privilege_escalation", r"\bprivilege escalation\b|\broot (access|privileges?)\b"),
+]
+
+
+def _cwe_numbers(value):
+    return re.findall(r"CWE[-_ ]?(\d+)", str(value or ""), re.IGNORECASE)
+
+
 def classify_capability(candidate: Dict[str, Any]) -> str:
-    """Klassificerar vad för capability ett fynd tillhandahåller angriparen."""
-    t = f"{candidate.get('title', '')} {candidate.get('problem', '')} {candidate.get('cwe', '')}".lower()
-    
-    if "redirect" in t:
-        return "open_redirect"
-    if "ssrf" in t:
-        return "ssrf"
-    if "traversal" in t or "lfi" in t or "directory traversal" in t:
-        return "path_traversal"
-    if "cors" in t:
-        return "cors_misconfiguration"
-    if "csrf" in t:
-        return "csrf"
-    if "prompt injection" in t or "llm" in t:
-        return "prompt_injection"
-    if "sql" in t or "sqli" in t:
-        return "sqli"
-    if "command injection" in t or "rce" in t:
-        return "rce"
-    if "oauth" in t or "token" in t:
-        return "oauth_leak"
-    if "secret" in t or "credential" in t or "password" in t:
-        return "secret_leak"
-    if "privilege" in t or "permission" in t or "root" in t:
-        return "privilege_escalation"
+    """Klassificerar vad för capability ett fynd tillhandahåller angriparen.
+
+    CWE-id först; annars ordgränsregex mot titeln (inte mot den fria problemtexten,
+    där t.ex. "Source-to-sink" står i nästan varje fynd)."""
+    for num in _cwe_numbers(candidate.get("cwe")):
+        cap = _CWE_CAPABILITY.get(num)
+        if cap:
+            return cap
+    t = str(candidate.get("title", "") or "").lower()
+    for cap, pattern in _TEXT_CAPABILITY:
+        if re.search(pattern, t):
+            return cap
     return "generic_defect"
 
 
@@ -104,21 +126,21 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         f["capability"] = classify_capability(f)
 
     chains = []
-    used_indices = set()
 
     for rule in CAPABILITY_RULES:
         sources = [f for f in findings if f["capability"] in rule["source_vuln"]]
         targets = [f for f in findings if f["capability"] in rule["target_vuln"]]
+        used_targets = set()
+        cvss = base_score(rule["combined_vector"])
 
+        # Högst en kedja per källfynd och regel, och varje mål används en gång (Issue #157).
         for src in sources:
-            for tgt in targets:
-                if src.get("id") == tgt.get("id"):
+            for idx, tgt in enumerate(targets):
+                if tgt is src or idx in used_targets:
                     continue
-                pair_key = tuple(sorted([src.get("id", ""), tgt.get("id", "")]))
-                if pair_key in used_indices:
+                if src.get("id") is not None and src.get("id") == tgt.get("id"):
                     continue
-
-                used_indices.add(pair_key)
+                used_targets.add(idx)
                 src["is_chained"] = True
                 tgt["is_chained"] = True
 
@@ -134,13 +156,9 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                 chain_finding = {
                     "id": chain_id,
                     "title": f"[EXPLOIT CHAIN] {rule['combined_impact']}",
-                    "severity": rule["combined_severity"],
+                    "severity": cvss["severity"],
                     "cwe": rule["combined_cwe"],
-                    "cvss": {
-                        "score": rule["combined_score"],
-                        "vector": f"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H",
-                        "severity": rule["combined_severity"]
-                    },
+                    "cvss": dict(cvss),
                     "file": f"{src.get('file', 'N/A')} -> {tgt.get('file', 'N/A')}",
                     "line": src.get("line", 1),
                     "problem": (
@@ -164,5 +182,6 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                     "framework_refs": refs
                 }
                 chains.append(chain_finding)
+                break
 
     return chains
