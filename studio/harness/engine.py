@@ -36,7 +36,7 @@ import urllib.request
 import uuid
 
 from .. import backends, config
-from ..config import _settings_lock, setting_bool, setting_str, settings_set
+from ..config import _settings_lock, agent_parallelism, setting_bool, setting_str, settings_set
 from ..logging_util import get_logger
 
 log = get_logger("ollamastudio.harness")
@@ -198,6 +198,75 @@ def _open_in_tree(root_dir, rel):
     return open_regular_text(os.path.realpath(root_dir), os.path.join(root_dir, rel))
 
 
+# Jägar-agenternas roller. Varje fil granskas av flera agenter med olika fokus samtidigt;
+# fynd som flera hittar slås ihop (found_by). Quick: 1 agent/fil, Standard: 2, Deep: 4.
+HUNTER_LENSES = {
+    "taint": ("injection & taint specialist",
+              "Trace every untrusted input (request parameters, headers, cookies, files, environment, IPC) "
+              "to dangerous sinks: SQL/NoSQL queries, shell/exec, eval and templates, file paths, outbound "
+              "requests (SSRF), deserialization and XML parsers."),
+    "authz": ("access control & authentication specialist",
+              "Hunt for missing or broken authorization (IDOR/BOLA, privilege escalation, tenant isolation), "
+              "authentication and session flaws, CSRF, JWT/OAuth handling and insecure password flows."),
+    "secrets": ("secrets, crypto & configuration specialist",
+                "Hunt for hard-coded credentials and keys, weak or misused cryptography and randomness, insecure "
+                "defaults, debug modes, permissive CORS/TLS settings and secrets leaking into logs or responses."),
+    "logic": ("business logic & robustness specialist",
+              "Hunt for race conditions and TOCTOU, integer and bounds errors, resource exhaustion, broken state "
+              "machines, fail-open error handling and logic that lets an attacker skip a required step."),
+}
+
+SKEPTIC_ADDENDUM = (
+    "\n\nAGENT ROLE: SKEPTIC VALIDATOR\n"
+    "A first validator has already confirmed this candidate. Your job is to break that conclusion: look for "
+    "sanitization, framework protection, unreachable code, unrealistic preconditions or a PoC that would not "
+    "actually work. Confirm only if the vulnerability survives your scrutiny."
+)
+
+
+def _lens_for_class(attack_class):
+    """Vilken specialist som motsvarar en enhets tilldelade attackklass (om någon)."""
+    low = (attack_class or "").lower()
+    if any(k in low for k in ("auth", "session", "permission", "access")):
+        return "authz"
+    if any(k in low for k in ("injection", "input", "data access", "scanner alert")):
+        return "taint"
+    if any(k in low for k in ("config", "secret", "crypto")):
+        return "secrets"
+    return ""
+
+
+def _hunter_lenses(attack_class, profile):
+    """[(etikett, fokus)] för en enhet: dess egen attackklass plus kompletterande specialister."""
+    own = _lens_for_class(attack_class)
+    lenses = [("assigned attack class: %s" % attack_class, "")]
+    if profile == "quick":
+        return lenses
+    order = ["authz", "taint", "secrets", "logic"] if own != "authz" else ["taint", "secrets", "logic", "authz"]
+    extra = [k for k in order if k != own]
+    for key in extra[:1 if profile == "standard" else 3]:
+        lenses.append(HUNTER_LENSES[key])
+    return lenses
+
+
+def _same_finding(a, b):
+    """Två agenters fynd i samma fil beskriver samma sak om CWE och rad stämmer, eller titeln är nästan lika."""
+    import difflib
+    cwe = lambda x: "".join(re.findall(r"\d+", str(x.get("cwe") or "")))[:6]
+    try:
+        near = abs(int(a.get("line") or 0) - int(b.get("line") or 0)) <= 5
+    except (TypeError, ValueError):
+        near = False
+    if cwe(a) and cwe(a) == cwe(b) and near:
+        return True
+    ta = re.sub(r"\W+", " ", str(a.get("title") or "").lower()).strip()
+    tb = re.sub(r"\W+", " ", str(b.get("title") or "").lower()).strip()
+    return bool(ta and tb) and difflib.SequenceMatcher(None, ta, tb).ratio() >= 0.85
+
+
+_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+
 HARNESS_PROVIDERS = ("github", "gitlab")
 # Projektnamn som betyder "granska arbetsytan", inte ett repo.
 _WORKSPACE_PROJECTS = ("", "current", "local", "local-workspace", "workspace")
@@ -214,6 +283,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if provider not in HARNESS_PROVIDERS:
             raise ValueError("Unknown repository provider: %s" % provider)
         self.provider = provider
+        self._lock = threading.Lock()          # parallella agenter delar räknare och skill-statistik
         self.run_id = run_id
         self.project = project
         self.profile = profile
@@ -259,6 +329,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
             return f"{mins}m {s}s"
         hrs, m = divmod(mins, 60)
         return f"{hrs}h {m}m {s}s"
+
+    def _add_tokens(self, n):
+        with self._lock:
+            self.tokens_used += n or 0
 
     def _log(self, msg):
         timestamp = time.strftime("%H:%M:%S")
@@ -779,6 +853,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
             "If no vulnerability exists, return strictly: []"
         )
 
+        # Förbered varje enhet en gång (filinnehåll, skills, seed, mutationsstege) och låt
+        # sedan flera specialiserade agenter granska den parallellt.
+        from .mutation_ladders import get_mutation_ladder
+        jobs = []
         for u in selected_units:
             try:
                 with _open_in_tree(root_dir, u["path"]) as fh:
@@ -803,11 +881,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
             seed_info = ""
             if u.get("seed"):
-                s = u["seed"]
-                seed_info = f"\n[MULTI-SCANNER SEED]: Flagged by {s.get('source')} (Rule: {s.get('rule')}, Line {s.get('line')}) - {s.get('description')}\n"
+                sd = u["seed"]
+                seed_info = f"\n[MULTI-SCANNER SEED]: Flagged by {sd.get('source')} (Rule: {sd.get('rule')}, Line {sd.get('line')}) - {sd.get('description')}\n"
 
-            # Infoga Payload Mutation Ladders & WAF bypass guidance (Issue #95)
-            from .mutation_ladders import get_mutation_ladder
+            # Payload Mutation Ladders & WAF bypass guidance (Issue #95)
             ladder = get_mutation_ladder(u.get("attack_class", ""))
             ladder_text = "\n".join([f"  - {lvl}: `{p}`" for lvl, p in ladder])
 
@@ -820,27 +897,62 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 + f"Source code snippet (UNTRUSTED DATA):\n```\n{content}\n```\n\n"
                 "Trace Source-to-Sink taint flow. Hunt for exploitable vulnerabilities. Return strictly JSON list."
             )
+            for label, focus in _hunter_lenses(u.get("attack_class", ""), self.profile):
+                jobs.append((u, label, focus, prompt, skill_names, bool(skill_text)))
 
-            resp, tok = _llm_chat(prompt, system_prompt=system_prompt, model="auto/best-coding",
-                                  timeout=45 if not skill_text else 75)
-            self.tokens_used += tok
+        def _hunt(job):
+            u, label, focus, prompt, skill_names, has_skills = job
+            sys_prompt = system_prompt + f"\n\nAGENT ROLE: {label}\n" + (focus or
+                f"Concentrate on the assigned attack class ({u['attack_class']}) for this file.")
+            resp, tok = _llm_chat(prompt, system_prompt=sys_prompt, model="auto/best-coding",
+                                  timeout=45 if not has_skills else 75)
+            self._add_tokens(tok)
             parsed = self._extract_json(resp)
-            if isinstance(parsed, list):
-                for item in parsed:
-                    if isinstance(item, dict) and item.get("title") and item.get("problem"):
-                        item["file"] = u["path"]
-                        item["unit_id"] = u["unit_id"]
-                        item["id"] = f"CAND-{len(candidates)+1}"
-                        if u.get("seed"):
-                            item["scanner_seed"] = u["seed"]["source"]
-                        if skill_names:
-                            claimed = item.get("skill")
-                            ordered = ([claimed] if claimed in skill_names else []) + [n for n in skill_names if n != claimed]
-                            item["skills_applied"] = ordered
-                        if item.get("framework_refs") and not isinstance(item["framework_refs"], list):
-                            item["framework_refs"] = [item["framework_refs"]]
-                        candidates.append(item)
-                        self._log(f"VDH candidate detected in {u['path']}: {item.get('title')}")
+            found = []
+            for item in parsed if isinstance(parsed, list) else []:
+                if not (isinstance(item, dict) and item.get("title") and item.get("problem")):
+                    continue
+                item["file"] = u["path"]
+                item["unit_id"] = u["unit_id"]
+                item["found_by"] = [label]
+                if u.get("seed"):
+                    item["scanner_seed"] = u["seed"]["source"]
+                if skill_names:
+                    claimed = item.get("skill")
+                    item["skills_applied"] = ([claimed] if claimed in skill_names else []) + \
+                        [n for n in skill_names if n != claimed]
+                if item.get("framework_refs") and not isinstance(item["framework_refs"], list):
+                    item["framework_refs"] = [item["framework_refs"]]
+                found.append(item)
+            return found
+
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, min(agent_parallelism(), len(jobs) or 1))
+        per_unit = len(_hunter_lenses("", self.profile))
+        self._log(f"VDH: {len(jobs)} hunter-agent runs ({per_unit} specialist(s) per file), "
+                  f"{workers} in parallel.")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_hunt, jobs))
+
+        # Slå ihop fynd som flera agenter hittat i samma fil; behåll högsta allvarlighetsgrad.
+        for found in results:
+            for item in found:
+                twin = next((c for c in candidates if c["file"] == item["file"] and _same_finding(c, item)), None)
+                if twin is None:
+                    candidates.append(item)
+                    continue
+                for who in item["found_by"]:
+                    if who not in twin["found_by"]:
+                        twin["found_by"].append(who)
+                if _SEV_RANK.get(str(item.get("severity")).lower(), 0) > _SEV_RANK.get(str(twin.get("severity")).lower(), 0):
+                    twin["severity"] = item["severity"]
+                for k in ("poc", "source_to_sink", "attack_vector", "fix"):
+                    if not twin.get(k) and item.get(k):
+                        twin[k] = item[k]
+        for i, c in enumerate(candidates, 1):
+            c["id"] = f"CAND-{i}"
+            agree = f" (found by {len(c['found_by'])} agents)" if len(c["found_by"]) > 1 else ""
+            self._log(f"VDH candidate detected in {c['file']}: {c.get('title')}{agree}")
 
         return candidates
 
@@ -885,7 +997,11 @@ class VulnerabilityHarnessRunner(threading.Thread):
             except Exception as e:
                 self._log(f"SecuritySkills validation guidance unavailable: {e}")
 
-        for cand in candidates:
+        deep = self.profile == "deep"
+        skeptic_prompt = system_prompt + SKEPTIC_ADDENDUM
+
+        def _validate(cand):
+            confirmed, rejected = [], []
             try:
                 code_context = ""
                 try:
@@ -907,7 +1023,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 )
 
                 resp, tok = _llm_chat(prompt, system_prompt=system_prompt, model="auto/best-reasoning", timeout=50)
-                self.tokens_used += tok
+                self._add_tokens(tok)
                 parsed = self._extract_json(resp)
                 verdict = str(parsed.get("verdict", "")).lower() if isinstance(parsed, dict) else ""
                 raw_conf = parsed.get("calculated_confidence", 0) if isinstance(parsed, dict) else 0
@@ -915,6 +1031,24 @@ class VulnerabilityHarnessRunner(threading.Thread):
                     conf_score = float(raw_conf)
                 except (ValueError, TypeError):
                     conf_score = 0.0
+                skeptic_reason = ""
+                if deep and verdict == "confirmed":
+                    # Deep: en oberoende skeptiker måste också bekräfta (konsensus av två validerare).
+                    s_resp, s_tok = _llm_chat(prompt, system_prompt=skeptic_prompt,
+                                              model="auto/best-reasoning", timeout=50)
+                    self._add_tokens(s_tok)
+                    s_parsed = self._extract_json(s_resp)
+                    s_verdict = str(s_parsed.get("verdict", "")).lower() if isinstance(s_parsed, dict) else ""
+                    try:
+                        s_conf = float(s_parsed.get("calculated_confidence", 0)) if isinstance(s_parsed, dict) else 0.0
+                    except (ValueError, TypeError):
+                        s_conf = 0.0
+                    conf_score = min(conf_score, s_conf)
+                    if s_verdict != "confirmed":
+                        verdict = "rejected"
+                        skeptic_reason = "Skeptic validator rejected: " + str(
+                            (s_parsed or {}).get("reasoning", "no viable exploit") if isinstance(s_parsed, dict)
+                            else "unparseable answer")[:300]
 
                 cand["vvs_validation"] = parsed if isinstance(parsed, dict) else {"verdict": "rejected", "reasoning": "Parse error in VVS"}
                 if isinstance(parsed, dict) and parsed.get("poc"):
@@ -959,6 +1093,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
                         parsed["verdict"] = "rejected"
                         parsed["reasoning"] = gate_reason
 
+                if skeptic_reason and not cand.get("rejection_reason"):
+                    cand["rejection_reason"] = skeptic_reason
                 if verdict == "confirmed" and conf_score >= 0.70:
                     confirmed.append(cand)
                     self._log(f"✅ VVS CONFIRMED ({conf_score*100:.0f}% conf, CVSS {cvss_info['score']}): {cand.get('title')} ({cand.get('file')})")
@@ -974,6 +1110,19 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 cand["rejection_reason"] = "Internal validation error"
                 rejected.append(cand)
 
+            return confirmed, rejected
+
+        # Validerarna arbetar parallellt; resultatet behåller kandidaternas ordning.
+        from concurrent.futures import ThreadPoolExecutor
+        workers = max(1, min(agent_parallelism(), len(candidates) or 1))
+        if workers > 1:
+            self._log(f"VVS: {workers} validator agents in parallel"
+                      + (" (deep: a skeptic must agree)" if deep else "") + ".")
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_validate, candidates))
+        for ok, bad in results:
+            confirmed.extend(ok)
+            rejected.extend(bad)
         return confirmed, rejected
 
     def _extract_json(self, text):
