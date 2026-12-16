@@ -204,6 +204,39 @@ class IssueFixerRunTests(_DbTestCase):
         self.assertEqual(runner.status, "needs_review")
         self.m["close"].assert_not_called()
 
+    def test_large_file_is_never_truncated(self):
+        # Issue #195: en fil över 15 000 tecken fick bara sina första 15 000 skickade
+        # och modellens (trunkerade) svar skrevs över hela filen.
+        big = "".join("def f%d():\n    return %d\n\n" % (i, i) for i in range(900)) + "def last():\n    return 1\n"
+        with open(self.target, "w", encoding="utf-8") as fh:
+            fh.write(big)
+
+        def echo(req, timeout=None):
+            prompt = json.loads(req.data.decode())["messages"][-1]["content"]
+            code = prompt.split("```\n", 1)[1].rsplit("\n```", 1)[0]
+            return _llm_response("```python\n" + code + "\n```\n")
+        self.m["urlopen"].side_effect = echo
+        runner = self._run()
+        content = self._read_target()
+        self.assertTrue(content.rstrip().endswith("return 1"), "the last function was cut off")
+        self.assertEqual(runner.status, "needs_review")
+
+    def test_too_large_file_is_not_patched(self):
+        huge = "x = 1\n" * 20000
+        with open(self.target, "w", encoding="utf-8") as fh:
+            fh.write(huge)
+        runner = self._run()
+        self.assertEqual(self._read_target(), huge)
+        self.m["urlopen"].assert_not_called()
+
+    def test_suspiciously_short_answer_is_rejected(self):
+        original = "".join("def f%d():\n    return %d\n\n" % (i, i) for i in range(200))
+        with open(self.target, "w", encoding="utf-8") as fh:
+            fh.write(original)
+        self.m["urlopen"].return_value = _llm_response("```python\ndef f0():\n    return 0\n```\n")
+        self._run()
+        self.assertEqual(self._read_target(), original)
+
     def test_tokens_from_llm_usage_are_counted(self):
         runner = self._run()
         self.assertEqual(runner.tokens_used, 123)
