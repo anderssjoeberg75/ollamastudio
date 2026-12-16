@@ -15,6 +15,16 @@ def _runner(project, provider="github"):
 
 
 class HarnessFetchTests(unittest.TestCase):
+    def setUp(self):
+        # Egen databas med harnessens tabeller – run() skriver sin sluttid där.
+        import studio.config as config
+        from studio.harness.engine import init_harness_db
+        tmp = tempfile.mkdtemp()
+        orig = config.DB_PATH
+        config.DB_PATH = os.path.join(tmp, "h.db")
+        self.addCleanup(setattr, config, "DB_PATH", orig)
+        init_harness_db()
+
     def test_gitlab_project_is_cloned_from_gitlab(self):
         tmp = tempfile.mkdtemp()
         r = _runner("group/sub/private-proj", provider="gitlab")
@@ -42,14 +52,16 @@ class HarnessFetchTests(unittest.TestCase):
 
     def test_explicit_name_without_slash_is_refused_not_workspace(self):
         r = _runner("My Project")
-        with patch.object(r, "_log") as log, patch("studio.config.code_workspace_root") as ws:
+        with patch.object(r, "_log") as log, patch.object(r, "_sync_db"), \
+                patch("studio.config.code_workspace_root") as ws:
             r.run()
         ws.assert_not_called()
         self.assertEqual(r.status, "error")
 
     def test_workspace_path_project_is_still_allowed(self):
         r = _runner("/srv/my-workspace")
-        with patch.object(r, "_log"), patch("studio.config.code_workspace_root", return_value=None) as ws:
+        with patch.object(r, "_log"), patch.object(r, "_sync_db"), \
+                patch("studio.config.code_workspace_root", return_value=None) as ws:
             r.run()
         ws.assert_called()
 
