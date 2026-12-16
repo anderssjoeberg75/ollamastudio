@@ -82,8 +82,13 @@ class BaseHandler(BaseHTTPRequestHandler):
     timeout = 30
 
     # Tystare loggning
+    # C0/C1-kontrolltecken skrivs som \xNN så att en begäran inte kan förfalska
+    # loggrader eller skicka terminalkoder (Issue #203).
+    _LOG_CTRL = {c: "\\x%02x" % c for c in (*range(0x20), *range(0x7f, 0xa0))}
+
     def log_message(self, fmt, *args):
-        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+        msg = (fmt % args).translate(self._LOG_CTRL)
+        sys.stderr.write("%s - %s\n" % (self.address_string(), msg))
 
     # ---- hjälpare ----
     def _host_ok(self):
