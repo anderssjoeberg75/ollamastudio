@@ -92,3 +92,44 @@ class UndoPerRootTests(unittest.TestCase):
             self.assertTrue(ok)
             with open(os.path.join(a, "README.md")) as f:
                 self.assertEqual(f.read(), "A original\n")
+
+
+class UndoGitGuardTests(unittest.TestCase):
+    """Ångra får inte skriva eller radera i .git via ett symlänkbyte (Issue #188)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.root, ".git"))
+        for name, text in (("config", "[core]\n"), ("HEAD", "ref: refs/heads/main\n")):
+            with open(os.path.join(self.root, ".git", name), "w") as f:
+                f.write(text)
+        p = patch.object(workspace, "code_workspace_root", return_value=self.root)
+        p.start()
+        self.addCleanup(p.stop)
+        workspace.undo_clear()
+        self.addCleanup(workspace.undo_clear)
+
+    def _swap_to_git_symlink(self):
+        import shutil
+        shutil.rmtree(os.path.join(self.root, "cfg"))
+        os.symlink(".git", os.path.join(self.root, "cfg"))
+
+    def test_restore_through_symlink_refused(self):
+        os.makedirs(os.path.join(self.root, "cfg"))
+        workspace.ws_write_file("cfg/config", "one\n")
+        workspace.ws_write_file("cfg/config", "two\n")
+        self._swap_to_git_symlink()
+        ok, _ = workspace.undo_file("cfg/config")
+        self.assertFalse(ok)
+        with open(os.path.join(self.root, ".git", "config")) as f:
+            self.assertEqual(f.read(), "[core]\n")
+
+    def test_delete_through_symlink_refused(self):
+        os.makedirs(os.path.join(self.root, "cfg"))
+        workspace.ws_write_file("cfg/HEAD", "new file\n")
+        self._swap_to_git_symlink()
+        ok, _ = workspace.undo_file("cfg/HEAD")
+        self.assertFalse(ok)
+        self.assertTrue(os.path.isfile(os.path.join(self.root, ".git", "HEAD")))
