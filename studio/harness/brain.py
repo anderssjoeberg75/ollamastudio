@@ -15,7 +15,9 @@ class SecurityBrain:
     """Håller tillstånd och historik för testade attackytor och endpoints."""
     def __init__(self, root_dir: str):
         self.root_dir = root_dir
-        self.harness_dir = os.path.join(root_dir, ".vulnerability-harness")
+        # Utanför det granskade trädet – se artifacts.py (Issue #185).
+        from .artifacts import artifact_dir
+        self.harness_dir = artifact_dir(root_dir, create=False)
         self.brain_file = os.path.join(self.harness_dir, "brain.json")
         self.journal_file = os.path.join(self.harness_dir, "journal.jsonl")
         self.data: Dict[str, Any] = {
@@ -42,9 +44,9 @@ class SecurityBrain:
                 pass
 
     def save(self):
-        os.makedirs(self.harness_dir, exist_ok=True)
         self.data["updated_at"] = time.time()
         try:
+            os.makedirs(self.harness_dir, mode=0o700, exist_ok=True)
             with open(self.brain_file, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, indent=2)
         except Exception:
@@ -52,13 +54,13 @@ class SecurityBrain:
 
     def log_journal_entry(self, event_type: str, details: Dict[str, Any]):
         """Skriver en händelse till journal.jsonl (för stegvis granskning och /resume)."""
-        os.makedirs(self.harness_dir, exist_ok=True)
         entry = {
             "timestamp": time.time(),
             "event": event_type,
             "details": details
         }
         try:
+            os.makedirs(self.harness_dir, mode=0o700, exist_ok=True)
             with open(self.journal_file, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry) + "\n")
         except Exception:

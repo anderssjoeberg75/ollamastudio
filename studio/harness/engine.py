@@ -16,7 +16,7 @@ MIT, © Riyan Pratama — se skills.py):
   LLM Top 10, CIS Docker/K8s, SLSA …) injicerade i VDH-prompten inom en profilbaserad budget.
 - VVS använder scanner-tuning-skillens falsklarmsklassning.
 - Bekräftade/avvisade fynd exporteras även i SecuritySkills normaliserade finding-format
-  (.vulnerability-harness/securityskills/<skill>.json).
+  (<appens datakatalog>/harness-artifacts/<projekt>/securityskills/<skill>.json).
 
 Modellstrategi:
 - VDH (Hunting): Snabb kodgranskare eller lokal modell (t.ex. Gemma4 12B eller OmniRoute auto/best-coding)
@@ -990,9 +990,9 @@ class VulnerabilityHarnessRunner(threading.Thread):
         return None
 
     def _save_artifacts(self, root_dir):
-        harness_dir = os.path.join(root_dir, ".vulnerability-harness")
+        from .artifacts import artifact_dir
         try:
-            os.makedirs(harness_dir, exist_ok=True)
+            harness_dir = artifact_dir(root_dir)     # aldrig i det granskade repot (Issue #185)
             findings_path = os.path.join(harness_dir, "findings.json")
             with open(findings_path, "w", encoding="utf-8") as fh:
                 json.dump({
@@ -1146,7 +1146,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
         msg.attach(MIMEText(body_text, "plain", "utf-8"))
 
         # Bifoga REPORT.md och findings.json om de finns
-        harness_dir = os.path.join(root_dir, ".vulnerability-harness")
+        from .artifacts import artifact_dir
+        harness_dir = artifact_dir(root_dir, create=False)
         rep_path = os.path.join(harness_dir, "REPORT.md")
         find_path = os.path.join(harness_dir, "findings.json")
 
