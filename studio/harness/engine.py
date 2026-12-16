@@ -41,7 +41,6 @@ from ..logging_util import get_logger
 
 log = get_logger("ollamastudio.harness")
 
-OMNIROUTE_URL = os.environ.get("OMNIROUTE_URL", "").strip()
 _active_runners = {}
 _runner_lock = threading.Lock()
 
@@ -50,10 +49,12 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
     """Anropar LLM via OmniRoute (i första hand) eller lokal llama-server.
     Returnerar (content, total_tokens).
     """
-    # 1. Prova OmniRoute (endast om konfigurerad)
-    if OMNIROUTE_URL:
+    # 1. Prova OmniRoute om den är påslagen i inställningarna (Issue #197)
+    from .. import omniroute_bridge
+    req_url = ""
+    if omniroute_bridge.omniroute_enabled():
         try:
-            req_url = OMNIROUTE_URL.rstrip("/") + "/chat/completions"
+            req_url = omniroute_bridge.api_base().rstrip("/") + "/chat/completions"
             target_model = model or "auto/best-coding"
             payload = {
                 "model": target_model,
@@ -65,7 +66,8 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 "max_tokens": 4096
             }
             body = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})
+            headers = dict(omniroute_bridge._headers(), **{"Content-Type": "application/json"})
+            req = urllib.request.Request(req_url, data=body, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
                 tokens = data.get("usage", {}).get("total_tokens", 0)
@@ -78,8 +80,8 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
             log.warning("OmniRoute anrop misslyckades (%s), provar lokal backend: %s", req_url, e)
 
     # 2. Fallback: Lokal llama-server / Ollama
-    base = backends.select_optimal_backend()
     try:
+        base = backends.select_optimal_backend()
         from ..llama_bridge import detect_backend_type
         if detect_backend_type(base) == "llama_server":
             req_url = base.rstrip("/") + "/v1/chat/completions"
@@ -117,7 +119,8 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 return data.get("response", "").strip(), eval_count
     except Exception as e:
         log.error("Lokal fallback misslyckades: %s", e)
-        return "", 0
+    # Varje väg slutar med (text, tokens) – anroparna packar upp tuppeln (Issue #197).
+    return "", 0
 
 
 def init_harness_db():
