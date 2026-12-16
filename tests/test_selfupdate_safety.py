@@ -67,6 +67,39 @@ class SelfUpdateSafetyTests(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertEqual(self._head(), before)
 
+    def _broken_check(self, exc):
+        import sys
+        real = subprocess.run
+
+        def run(cmd, *a, **k):
+            if cmd and cmd[0] == sys.executable:
+                raise exc
+            return real(cmd, *a, **k)
+        return run
+
+    def test_import_check_timeout_or_error_rolls_back(self):
+        import sys
+        for exc in (subprocess.TimeoutExpired([sys.executable], 60), OSError("no python")):
+            with self.subTest(exc=type(exc).__name__):
+                before = self._head()
+                self._commit("ollama_web.py", "x = %d\n" % id(exc))
+                g(self.work, "push")
+                with patch.object(selfupdate.subprocess, "run", side_effect=self._broken_check(exc)):
+                    r = selfupdate.self_update()
+                self.assertFalse(r["ok"])
+                self.assertFalse(r["restart"])
+                self.assertEqual(self._head(), before)
+                g(self.app, "fetch", "-q")
+
+    def test_unknown_head_refuses_to_pull(self):
+        before = self._head()
+        self._commit("ollama_web.py", "x = 99\n")
+        g(self.work, "push")
+        with patch.object(selfupdate, "_head", return_value=""):
+            r = selfupdate.self_update()
+        self.assertFalse(r["ok"])
+        self.assertEqual(self._head(), before)
+
     def test_same_sha_means_no_restart_regardless_of_locale(self):
         with patch.dict(os.environ, {"LC_ALL": "sv_SE.UTF-8", "LANG": "sv_SE.UTF-8"}):
             r = selfupdate.self_update()
