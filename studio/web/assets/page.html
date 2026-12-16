@@ -761,6 +761,7 @@
                 <label>Context length (tokens)<input type="number" id="stCodeCtx" min="0" placeholder="8192"></label>
                 <label>Temperature<input type="number" id="stCodeTemp" min="0" max="2" step="0.05" placeholder="0.2"></label>
                 <label>Command timeout (s)<input type="number" id="stRunTimeout" min="1" placeholder="120"></label>
+                <label title="How many review and vulnerability-scan agents run at the same time. Local models queue parallel requests, so raise this mainly for fast or cloud backends.">Parallel review agents (1–8)<input type="number" id="stAgents" min="1" max="8" placeholder="4"></label>
               </div>
               <label class="st-check"><input type="checkbox" id="stRunEnabled"> Allow Codex to run commands</label>
               <label class="st-check"><input type="checkbox" id="stMcpEnabled"> Enable MCP endpoint (off by default)</label>

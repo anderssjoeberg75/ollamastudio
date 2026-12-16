@@ -209,6 +209,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_CODE_RUN` | `0` | Master switch for running commands. When it is off, Codex runs nothing, whatever the permission level. |
 | `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Commands that run without asking. Extra arguments are allowed only if they are known-safe flags for that tool or positional arguments that tool accepts (existing paths in the workspace for pytest/flake8/ruff, `ruff check`, `unittest discover` or workspace modules, `./` packages for `go test`, test names for `cargo test`); `make`, `npm` and other tools get no extra arguments, and `@argfiles` are refused. Anything else asks first. End an entry with ` *` (e.g. `pytest *`) to allow any arguments. |
 | `OLLAMA_STUDIO_CODE_RUN_TIMEOUT` | `120` | Seconds per command (1–600). |
+| `OLLAMA_STUDIO_AGENTS` | `4` | How many review and vulnerability-scan agents run at the same time (1–8). Also under ⚙ Settings → Codex. Local Ollama serves parallel requests one after another unless `OLLAMA_NUM_PARALLEL` is raised, so higher values mainly help fast or cloud backends. |
 | `OLLAMA_STUDIO_CODE_STEPS` | `0` | Tool steps per run. `0` means unlimited; loop detection and **■ Stop** still apply. |
 | `OLLAMA_STUDIO_CODE_CTX` | `8192` | `num_ctx` for Codex. Without it, Ollama often uses 2048 and the agent loses its instructions. |
 | `OLLAMA_STUDIO_CODE_TEMP` | `0.2` | Temperature for Codex. |
@@ -470,8 +471,8 @@ The **Vuln Harness** view runs a code audit inspired by Cloudflare's and AWS's s
 | --- | --- |
 | 1. **Reconnaissance** | Collects source, infrastructure, CI and dependency files. Runs **Gitleaks**, **Bandit** and **Semgrep** if they are installed, to seed the hunt. |
 | 2. **Coverage ledger** | Assigns each file an attack class and a priority: auth and session, injection, data access, configuration and secrets, container, CI/CD, IaC, dependencies. Scanner hits come first. |
-| 3–4. **VDH hunting** | The hunter model (`auto/best-coding`) traces source-to-sink taint flow, guided by SecuritySkills playbooks, and emits structured candidates with CWE, framework controls, PoC and fix. |
-| 5. **VVS validation** | The validator model (`auto/best-reasoning`) scores each candidate: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. A **7-question gate** (reading the validator's scores) and a **Never-Submit** filter (matched on title and CWE; never applied to CWE-79/89/78/22/918) drop non-exploitable findings. |
+| 3–4. **VDH hunting** | A squad of hunter agents (`auto/best-coding`) works **in parallel**: each file is reviewed by its own attack-class agent plus complementary specialists – injection & taint, access control & authentication, secrets/crypto/configuration, and business logic & robustness (Quick: 1 agent per file, Standard: 2, Deep: 4). They trace source-to-sink taint flow, guided by SecuritySkills playbooks, and emit candidates with CWE, framework controls, PoC and fix. Findings several agents report are merged and show which agents found them. |
+| 5. **VVS validation** | Validator agents (`auto/best-reasoning`) check the candidates in parallel; in the Deep profile an independent **skeptic validator** must also confirm a finding. Each candidate is scored: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. A **7-question gate** (reading the validator's scores) and a **Never-Submit** filter (matched on title and CWE; never applied to CWE-79/89/78/22/918) drop non-exploitable findings. |
 | 5a. **Exploit chains** | Confirmed findings are classified by CWE id (word-boundary text only as fallback) and combined into at most one chain per source finding and rule, e.g. open redirect → OAuth token theft. The chain's CVSS score is computed from its own vector. Findings that are only reportable as part of a chain (open redirect, missing headers) are rejected if no chain used them. |
 | 5b. **External pentest** | If explicitly authorized, runs installed `nmap`, `nuclei` and `nikto` against the project's configured production server. Targets must be on the operator-configured allowlist; `safe` mode excludes intrusive templates and scripts. |
 | 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON to `harness-artifacts/<project>-<hash>/` next to the settings database – never inside the audited repository. Opening GitHub issues and e-mailing the report are **opt-in** per run. External pentest findings are never published as issues, and duplicates are skipped. |
@@ -640,6 +641,9 @@ Gitleaks is available from its release page or your package manager.
     issues for confirmed vulnerabilities is opt-in;
   - 🛠 **Auto-fix** (see below).
 
+  Inside each repository the security and ponytail reviews run as a **team of agents**: the repository is split into
+  balanced parts (one level down when one directory dominates), one agent reviews each part in parallel, and a shared
+  issue writer makes sure the same finding – or one that is already an open issue – is filed only once.
   Repositories are audited one at a time, a failing repository does not stop the rest, and the status line shows
   how many repositories succeeded and how many vulnerabilities were confirmed. Production-server testing uses each
   repository's own saved target.

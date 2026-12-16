@@ -17,6 +17,7 @@ import uuid
 
 from . import backends
 from . import config
+from .config import agent_parallelism
 from .config import (
     _settings_lock, code_options,
     code_workspace_root, prefs_all, setting_str, settings_set
@@ -784,7 +785,7 @@ PONYTAIL_AUDIT_PROMPT = (
 
 
 def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False, provider="",
-                              allow_edits=False):
+                              allow_edits=False, issue_sink=None):
     """Kör ett granskningsvarv i bakgrunden och returnerar (antal_issues, felmeddelande).
 
     Granskningar ändrar aldrig koden; bara auto-fix-passet skickar allow_edits=True (Issue #127)."""
@@ -913,7 +914,10 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                 title = args.get("title") or args.get("titel") or ""
                 desc = args.get("description") or args.get("desc") or ""
                 labels = args.get("labels") or "security"
-                ok, res = _create_repo_issue(title, desc, labels=labels, project_slug=project_slug, provider=provider)
+                if issue_sink is not None:
+                    ok, res = issue_sink.create(title, desc, labels=labels)
+                else:
+                    ok, res = _create_repo_issue(title, desc, labels=labels, project_slug=project_slug, provider=provider)
                 if ok:
                     ctx.issues_created = getattr(ctx, "issues_created", 0) + 1
                 result = ("OK: Skapade issue %s" if ok else "FEL: %s") % res
@@ -946,10 +950,13 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
         if msg and not getattr(ctx, "issues_created", 0):
             findings = extract_findings_from_text(msg)
             for f in findings:
-                ok, res = _create_repo_issue(
-                    f["title"], f["description"],
-                    labels=f.get("labels"), project_slug=project_slug, provider=provider
-                )
+                if issue_sink is not None:
+                    ok, res = issue_sink.create(f["title"], f["description"], labels=f.get("labels"))
+                else:
+                    ok, res = _create_repo_issue(
+                        f["title"], f["description"],
+                        labels=f.get("labels"), project_slug=project_slug, provider=provider
+                    )
                 if ok:
                     ctx.issues_created = getattr(ctx, "issues_created", 0) + 1
         break
@@ -957,6 +964,148 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
     if return_full_text:
         return getattr(ctx, "issues_created", 0), getattr(ctx, "last_error", None), full
     return getattr(ctx, "issues_created", 0), getattr(ctx, "last_error", None)
+
+
+# --------------------------------------------------------------------------
+# Granskningslag: flera agenter granskar var sin del av repot parallellt.
+# --------------------------------------------------------------------------
+def _review_skip(name):
+    from .codex.workspace import CODE_SKIP_DIRS
+    return name.startswith(".") or name in CODE_SKIP_DIRS
+
+
+def _source_weight(path, cap=5000):
+    """Antal filer under en sökväg (1 för en fil), utan vendor- och dolda kataloger."""
+    if os.path.isfile(path):
+        return 1
+    n = 0
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if not _review_skip(d)]
+        n += len([f for f in filenames if not f.startswith(".")])
+        if n >= cap:
+            break
+    return n
+
+
+def _partition_repo(root, n):
+    """Dela repot i högst n delar med ungefär lika många filer: [[relativa sökvägar], ...].
+
+    En katalog som dominerar (t.ex. src/) delas en nivå ner om den har flera
+    underkataloger, så att agenterna inte alla hamnar i samma del."""
+    def entries(rel):
+        base = os.path.join(root, rel) if rel else root
+        out = []
+        for name in sorted(os.listdir(base)):
+            if _review_skip(name):
+                continue
+            r = os.path.join(rel, name).replace(os.sep, "/") if rel else name
+            w = _source_weight(os.path.join(root, r))
+            if w:
+                out.append([r, w])
+        return out
+
+    try:
+        items = entries("")
+    except OSError:
+        return []
+    for _ in range(2):                       # högst två nivåer ner
+        if len(items) >= n:
+            break
+        items.sort(key=lambda x: -x[1])
+        for i, (rel, w) in enumerate(items):
+            full = os.path.join(root, rel)
+            subdirs = [d for d in os.listdir(full) if os.path.isdir(os.path.join(full, d)) and not _review_skip(d)] \
+                if os.path.isdir(full) else []
+            if len(subdirs) >= 2:
+                items[i:i + 1] = entries(rel)
+                break
+        else:
+            break
+    if not items:
+        return []
+    bins = [[[], 0] for _ in range(max(1, min(n, len(items))))]
+    for rel, w in sorted(items, key=lambda x: (-x[1], x[0])):
+        target = min(bins, key=lambda b: b[1])
+        target[0].append(rel)
+        target[1] += w
+    return [sorted(b[0]) for b in bins if b[0]]
+
+
+class _IssueSink:
+    """Gemensam issue-skapare för parallella agenter: samma fynd blir bara en issue,
+    och redan öppna issues med samma titel skapas inte igen."""
+
+    def __init__(self, project_slug, provider):
+        self.project_slug, self.provider = project_slug, provider
+        self.lock = threading.Lock()
+        self.count = 0
+        try:
+            existing = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider) or []
+        except Exception:
+            existing = []
+        self.titles = [self._norm(i.get("title")) for i in existing if isinstance(i, dict)]
+
+    @staticmethod
+    def _norm(title):
+        import re
+        return re.sub(r"\W+", " ", str(title or "").lower()).strip()
+
+    def _seen(self, key):
+        import difflib
+        return any(key == t or difflib.SequenceMatcher(None, key, t).ratio() >= 0.9 for t in self.titles)
+
+    def create(self, title, description="", labels=None):
+        key = self._norm(title)
+        with self.lock:
+            if not key or self._seen(key):
+                return False, "duplicate of an issue already reported"
+            self.titles.append(key)
+        ok, res = _create_repo_issue(title, description, labels=labels, project_slug=self.project_slug,
+                                     provider=self.provider)
+        with self.lock:
+            if ok:
+                self.count += 1
+            else:
+                self.titles.remove(key)
+        return ok, res
+
+
+def _run_review_squad(prompt, model, project_slug, base_url=None, provider="", status_cb=None):
+    """Kör granskningen som ett lag: en agent per del av repot, parallellt.
+    Returnerar (antal skapade issues, [fel])."""
+    import contextvars
+    from concurrent.futures import ThreadPoolExecutor
+    root = code_workspace_root()
+    parts = _partition_repo(root, agent_parallelism()) if root else []
+    if not parts:
+        parts = [[]]
+    sink = _IssueSink(project_slug, provider)
+    total = len(parts)
+
+    def scoped(i, paths):
+        if not paths:
+            return prompt
+        return (prompt + "\n\nASSIGNED SCOPE (agent %d of %d): review ONLY these paths – other agents "
+                "cover the rest of the repository at the same time, so do not report findings outside "
+                "your scope:\n%s" % (i, total, "\n".join("- " + p for p in paths)))
+
+    if status_cb:
+        status_cb("%d granskningsagenter arbetar parallellt i %s…" % (total, project_slug))
+    with ThreadPoolExecutor(max_workers=total) as pool:
+        futures = [pool.submit(contextvars.copy_context().run, _run_single_headless_pass,
+                               scoped(i, paths), model, project_slug, base_url=base_url,
+                               provider=provider, issue_sink=sink)
+                   for i, paths in enumerate(parts, 1)]
+        errors = []
+        for i, fut in enumerate(futures, 1):
+            try:
+                res = fut.result()
+                err = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+            except Exception as e:
+                err = str(e)
+            if err:
+                errors.append("agent %d: %s" % (i, err))
+    return sink.count, errors
 
 
 def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, provider=""):
@@ -1232,16 +1381,18 @@ def run_headless_audit(project, branch="", run_security=True, run_ponytail=True,
                 sec_prompt = SECURITY_AUDIT_PROMPT + "\n\n" + mode_instructions.get(mode, mode_instructions["safe"])
                 if status_cb:
                     status_cb("Kör säkerhetsgranskning (kod/SAST, läge: %s) mot %s (%s på %s)..." % (mode, project, sec_model, base_url))
-                sec_count, sec_err = _run_single_headless_pass(sec_prompt, sec_model, project, base_url=base_url, provider=provider)
-                if sec_err:
-                    errors.append("Säkerhetsgranskning: " + sec_err)
+                sec_count, sec_errs = _run_review_squad(sec_prompt, sec_model, project, base_url=base_url,
+                                                        provider=provider, status_cb=status_cb)
+                if sec_errs:
+                    errors.append("Säkerhetsgranskning: " + "; ".join(sec_errs))
 
             if run_ponytail:
                 if status_cb:
                     status_cb("Kör ponytail-audit mot %s (%s på %s)..." % (project, pny_model, base_url))
-                pny_count, pny_err = _run_single_headless_pass(PONYTAIL_AUDIT_PROMPT, pny_model, project, base_url=base_url, provider=provider)
-                if pny_err:
-                    errors.append("Ponytail-audit: " + pny_err)
+                pny_count, pny_errs = _run_review_squad(PONYTAIL_AUDIT_PROMPT, pny_model, project,
+                                                        base_url=base_url, provider=provider, status_cb=status_cb)
+                if pny_errs:
+                    errors.append("Ponytail-audit: " + "; ".join(pny_errs))
 
             if run_resolve:
                 if status_cb:
