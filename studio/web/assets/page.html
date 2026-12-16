@@ -976,20 +976,30 @@
 <div class="overlay" id="scheduleOverlay">
   <div class="modal" style="max-width:680px;width:95%;max-height:90vh;overflow-y:auto">
     <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px">
-      <h3 style="margin:0;display:flex;align-items:center;gap:8px">⏰ Schedule Audits (GitHub)</h3>
+      <h3 style="margin:0;display:flex;align-items:center;gap:8px">⏰ Schedule Audits &amp; Vulnerability Scans</h3>
       <button class="btn ghost small" onclick="closeScheduleModal()" style="font-size:16px;line-height:1;padding:4px 8px">✕</button>
     </div>
     <p style="color:var(--subtle);font-size:13px;margin:0 0 16px">
-      Schedule automated security and ponytail reviews for your GitHub repositories. Findings are automatically filed as Issues directly in the respective GitHub repository.
+      Schedule vulnerability scans and code reviews for one repository, a selection, or every repository your GitHub/GitLab token can reach – private ones included. Review findings are filed as Issues in each repository.
     </p>
 
     <div style="background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:18px">
       <div style="font-weight:600;font-size:13px;margin-bottom:10px;color:var(--text)">➕ Add new schedule</div>
       <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px;margin-bottom:12px">
         <div>
-          <label style="display:block;font-size:12px;color:var(--subtle);margin-bottom:4px">GitHub repository</label>
+          <label style="display:block;font-size:12px;color:var(--subtle);margin-bottom:4px">Repositories</label>
+          <select id="schScope" onchange="onScheduleScopeChange()" style="width:100%;background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px;margin-bottom:6px">
+            <option value="single">One repository</option>
+            <option value="selected">Selected repositories</option>
+            <option value="all">All repositories</option>
+          </select>
           <select id="schProjectSelect" style="width:100%;background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px">
             <option value="">Loading repositories…</option>
+          </select>
+          <select id="schAllProvider" style="display:none;width:100%;background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px">
+            <option value="">GitHub and GitLab</option>
+            <option value="github">Only GitHub</option>
+            <option value="gitlab">Only GitLab</option>
           </select>
         </div>
         <div>
@@ -1008,7 +1018,17 @@
         </div>
       </div>
 
-      <div style="display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px;margin-bottom:12px">
+      <div id="schRepoPicker" style="display:none;margin-bottom:12px;border:1px solid var(--border);border-radius:8px;padding:8px">
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
+          <input id="schRepoFilter" oninput="renderScheduleRepoPicker()" placeholder="Filter repositories…" style="flex:1;background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:6px 8px;font-size:12px">
+          <button class="btn ghost small" type="button" onclick="setScheduleRepoSelection(true)">Select shown</button>
+          <button class="btn ghost small" type="button" onclick="setScheduleRepoSelection(false)">Clear</button>
+          <span id="schRepoCount" style="font-size:12px;color:var(--subtle)"></span>
+        </div>
+        <div id="schRepoList" style="max-height:200px;overflow-y:auto;display:flex;flex-direction:column;gap:2px;font-size:13px"></div>
+      </div>
+
+      <div id="schProdRow" style="display:grid;grid-template-columns:1.3fr 1fr 1fr;gap:12px;margin-bottom:12px">
         <div>
           <label style="display:block;font-size:12px;color:var(--subtle);margin-bottom:4px">Production server for project (IP or DNS)</label>
           <input id="schProdServer" placeholder="e.g. https://app.domain.com or http://192.168.1.50:8080" style="width:100%;background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:8px 10px;font-size:13px;box-sizing:border-box">
@@ -1041,6 +1061,23 @@
           <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
             <input type="checkbox" id="schRunResolve" style="accent-color:var(--accent)">
             🛠️ Auto-Fix findings (Resolve)
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="schRunHarness" style="accent-color:var(--accent)">
+            🔍 Vulnerability scan (Harness)
+          </label>
+        </div>
+        <div style="display:flex;gap:14px;align-items:center;font-size:12px;color:var(--subtle);margin-top:8px;flex-wrap:wrap">
+          <span>Harness profile
+            <select id="schHarnessProfile" style="background:var(--card);border:1px solid var(--border);border-radius:6px;color:var(--text);padding:3px 6px;font-size:12px">
+              <option value="quick">Quick</option>
+              <option value="standard" selected>Standard</option>
+              <option value="deep">Deep</option>
+            </select>
+          </span>
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
+            <input type="checkbox" id="schHarnessIssues" style="accent-color:var(--accent)">
+            Open issues for confirmed vulnerabilities
           </label>
         </div>
       </div>

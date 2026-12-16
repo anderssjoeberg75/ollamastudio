@@ -3958,22 +3958,21 @@ async function populateScheduleProjects(){
   if(!sel) return;
   sel.innerHTML = '<option value="">Loading repositories…</option>';
   try{
-    const groups = await Promise.all(["github", "gitlab"].map(async provider => {
-      try {
-        const response = await api(`/api/${provider}/repos`, {headers: headers(false)});
-        const data = await response.json();
-        return {provider, repos: data.repos || []};
-      } catch (_) {
-        return {provider, repos: []};
-      }
-    }));
+    let all = {};
+    try {
+      const response = await api('/api/harness/repos', {headers: headers(false)});
+      all = await response.json();
+    } catch (_) {}
+    const groups = ["github", "gitlab"].map(provider => ({provider, repos: (all[provider] || {}).repos || []}));
+    scheduleRepos = groups.flatMap(g => g.repos.map(r => ({slug: r.slug, private: !!r.private, provider: g.provider})));
+    renderScheduleRepoPicker();
     let html = '<option value="">-- Select repository --</option>';
     for (const group of groups) {
       if (!group.repos.length) continue;
       html += `<optgroup label="${group.provider === 'github' ? 'GitHub' : 'GitLab'}">`;
       for (const repo of group.repos) {
         const slug = repo.slug || repo.name;
-        if (slug) html += `<option value="${escSch(slug)}" data-provider="${group.provider}">${escSch(slug)}</option>`;
+        if (slug) html += `<option value="${escSch(slug)}" data-provider="${group.provider}">${repo.private ? '🔒 ' : ''}${escSch(slug)}</option>`;
       }
       html += '</optgroup>';
     }
@@ -4064,6 +4063,14 @@ async function loadScheduleJobs(){
         : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
       const resBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_resolve', ${!resOn})" title="${resOn ? 'Auto-fix findings active — click to disable' : 'Auto-fix findings inactive — click to enable'}" style="${resStyle}"><span>🛠️</span><span>Auto-Fix</span></button>`;
 
+      const harOn = !!job.run_harness;
+      const harStyle = harOn
+        ? 'background:rgba(59,130,246,0.12);border:1px solid var(--accent);color:var(--accent);font-weight:600'
+        : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
+      const harBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_harness', ${!harOn})" title="${harOn ? 'Vulnerability scan (' + escSch(job.harness_profile || 'standard') + ') active — click to disable' : 'Vulnerability scan inactive — click to enable'}" style="${harStyle}"><span>🔍</span><span>Vuln scan</span></button>`;
+      const scopeIcon = job.scope === 'all' ? '🌐' : (job.scope === 'selected' ? '📚' : '🐙');
+      const scopeTitle = job.scope === 'selected' ? escSch((job.targets || []).join(', ')) : escSch(job.project);
+
       // Säkerhetsläge / Testläge väljare
       let modeBorder = 'var(--accent)';
       let modeColor = 'var(--accent-hov)';
@@ -4105,8 +4112,8 @@ async function loadScheduleJobs(){
         <div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:6px;overflow:hidden">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%">
-              <span style="font-weight:600;font-size:14px;color:var(--text);white-space:nowrap">🐙 ${escSch(job.project)}</span>
-              ${secBadge} ${penBadge} ${pnyBadge} ${resBadge} ${secModeBadge} ${prodBadge}
+              <span style="font-weight:600;font-size:14px;color:var(--text);white-space:nowrap" title="${scopeTitle}">${scopeIcon} ${escSch(job.project)}</span>
+              ${secBadge} ${penBadge} ${pnyBadge} ${resBadge} ${harBadge} ${secModeBadge} ${prodBadge}
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
               <button class="btn accent small" onclick="runScheduleJobNow(${jsArg(job.id)})" ${job.running ? 'disabled' : ''} title="Run audit now">
@@ -4223,13 +4230,74 @@ async function saveEditedNextRun(jobId){
   }
 }
 
+let scheduleRepos = [];                 // [{slug, private, provider}] från /api/harness/repos
+const scheduleSelected = new Set();    // "provider:slug" för omfånget "valda repon"
+
+function onScheduleScopeChange(){
+  const scope = (document.getElementById('schScope') || {}).value || 'single';
+  const show = (id, on) => { const el = document.getElementById(id); if(el) el.style.display = on ? '' : 'none'; };
+  show('schProjectSelect', scope === 'single');
+  show('schAllProvider', scope === 'all');
+  show('schRepoPicker', scope === 'selected');
+  // Produktionsservern hör till ett enskilt projekt; för flera repon används varje repos egen inställning.
+  show('schProdRow', scope === 'single');
+  if(scope === 'selected') renderScheduleRepoPicker();
+}
+function scheduleRepoKey(r){ return r.provider + ':' + r.slug; }
+function shownScheduleRepos(){
+  const f = ((document.getElementById('schRepoFilter') || {}).value || '').trim().toLowerCase();
+  return scheduleRepos.filter(r => !f || r.slug.toLowerCase().includes(f));
+}
+function renderScheduleRepoPicker(){
+  const list = document.getElementById('schRepoList');
+  if(!list) return;
+  const shown = shownScheduleRepos();
+  list.innerHTML = shown.length ? shown.map(r => {
+    const key = scheduleRepoKey(r);
+    return '<label style="display:flex;gap:6px;align-items:center;cursor:pointer">'
+      + '<input type="checkbox" ' + (scheduleSelected.has(key) ? 'checked ' : '')
+      + 'onchange="toggleScheduleRepo(' + jsArg(key) + ', this.checked)">'
+      + (r.private ? '🔒 ' : '') + escSch(r.slug)
+      + ' <span style="color:var(--faint);font-size:11px">' + (r.provider === 'gitlab' ? 'GitLab' : 'GitHub') + '</span></label>';
+  }).join('') : '<div style="color:var(--faint)">No repositories found – check the GitHub/GitLab token in ⚙ Settings.</div>';
+  const cnt = document.getElementById('schRepoCount');
+  if(cnt) cnt.textContent = scheduleSelected.size + ' selected';
+}
+function toggleScheduleRepo(key, on){
+  if(on) scheduleSelected.add(key); else scheduleSelected.delete(key);
+  const cnt = document.getElementById('schRepoCount');
+  if(cnt) cnt.textContent = scheduleSelected.size + ' selected';
+}
+function setScheduleRepoSelection(on){
+  for(const r of shownScheduleRepos()){ if(on) scheduleSelected.add(scheduleRepoKey(r)); else scheduleSelected.delete(scheduleRepoKey(r)); }
+  renderScheduleRepoPicker();
+}
+
 async function addScheduleJob(){
   const sel = document.getElementById('schProjectSelect');
-  const project = (sel ? sel.value : '').trim();
-  if(!project){
+  const scope = (document.getElementById('schScope') || {}).value || 'single';
+  const project = scope === 'single' ? (sel ? sel.value : '').trim() : '';
+  let provider = scope === 'single' ? (sel && sel.selectedOptions[0] ? sel.selectedOptions[0].dataset.provider || '' : '')
+               : scope === 'all' ? ((document.getElementById('schAllProvider') || {}).value || '') : '';
+  let targets = [];
+  if(scope === 'single' && !project){
     toast('Select a repository first', true);
     return;
   }
+  if(scope === 'selected'){
+    const picked = [...scheduleSelected].map(k => ({provider: k.split(':')[0], slug: k.slice(k.indexOf(':') + 1)}));
+    if(!picked.length){ toast('Select at least one repository', true); return; }
+    const providers = new Set(picked.map(p => p.provider));
+    if(providers.size > 1){
+      toast('Selected repositories must all be GitHub or all GitLab – create one schedule per provider', true);
+      return;
+    }
+    provider = picked[0].provider;
+    targets = picked.map(p => p.slug);
+  }
+  const runHarness = !!(document.getElementById('schRunHarness') || {}).checked;
+  const harnessProfile = (document.getElementById('schHarnessProfile') || {}).value || 'standard';
+  const harnessIssues = !!(document.getElementById('schHarnessIssues') || {}).checked;
   const interval = parseInt(document.getElementById('schInterval').value, 10) || 24;
   const runTime = (document.getElementById('schTime') ? document.getElementById('schTime').value : '').trim();
   const runSecurity = document.getElementById('schRunSecurity') ? document.getElementById('schRunSecurity').checked : true;
@@ -4239,8 +4307,8 @@ async function addScheduleJob(){
   const prodToken = (document.getElementById('schProdToken') ? document.getElementById('schProdToken').value : '').trim();
   const secMode = (document.getElementById('schSecMode') ? document.getElementById('schSecMode').value : 'safe').trim() || 'safe';
 
-  if(!runSecurity && !runPonytail && !runResolve){
-    toast('Select at least one action (security, ponytail, or auto-fix)', true);
+  if(!runSecurity && !runPonytail && !runResolve && !runHarness){
+    toast('Select at least one action (security, ponytail, vulnerability scan or auto-fix)', true);
     return;
   }
 
@@ -4250,7 +4318,12 @@ async function addScheduleJob(){
       headers: headers(true),
       body: JSON.stringify({
         project: project,
-        provider: sel.selectedOptions[0]?.dataset.provider || "",
+        provider: provider,
+        scope: scope,
+        targets: targets,
+        run_harness: runHarness,
+        harness_profile: harnessProfile,
+        harness_issues: harnessIssues,
         interval_hours: interval,
         run_time: runTime,
         run_security: runSecurity,
@@ -4264,8 +4337,8 @@ async function addScheduleJob(){
     });
     const d = await r.json();
     if(!d.ok) throw new Error(d.error || 'could not save schedule');
-    toast('Schedule saved for ' + project);
-    if(prodServer || secMode){
+    toast('Schedule saved for ' + ((d.job && d.job.project) || project));
+    if(scope === 'single' && (prodServer || secMode)){
       currentProjectTargets[project] = {project, prod_server: prodServer, has_token: !!prodToken, sec_mode: secMode};
       renderProjectTargets(currentProjectTargets);
     }
@@ -4311,10 +4384,9 @@ async function toggleScheduleFeature(id, featureKey, newVal){
   const jobs = window._lastScheduleJobs || [];
   const job = jobs.find(j => j.id === id);
   if(job && !newVal){
-    const willSec = featureKey === 'run_security' ? false : !!job.run_security;
-    const willPny = featureKey === 'run_ponytail' ? false : !!job.run_ponytail;
-    if(!willSec && !willPny){
-      toast('At least one audit type (security or ponytail) must be active', true);
+    const will = k => featureKey === k ? false : !!job[k];
+    if(!will('run_security') && !will('run_ponytail') && !will('run_harness') && !will('run_resolve')){
+      toast('At least one action (security, ponytail, vulnerability scan or auto-fix) must be active', true);
       return;
     }
   }
@@ -4332,7 +4404,9 @@ async function toggleScheduleFeature(id, featureKey, newVal){
     if(!d.ok) throw new Error(d.error || 'could not update');
     const labelMap = {
       run_security: 'Security audit',
-      run_ponytail: 'Ponytail audit'
+      run_ponytail: 'Ponytail audit',
+      run_harness: 'Vulnerability scan',
+      run_resolve: 'Auto-fix'
     };
     const name = labelMap[featureKey] || featureKey;
     toast(name + (newVal ? ' enabled' : ' disabled'));

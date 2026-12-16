@@ -544,7 +544,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 return self._send_json({"ok": False, "error": str(e)}, 500)
 
         if path == "/api/schedule/jobs":
-            saved = schedule_save(data if isinstance(data, dict) else {})
+            try:
+                saved = schedule_save(data if isinstance(data, dict) else {})
+            except ValueError as e:
+                return self._send_json({"ok": False, "error": str(e)}, 400)
             return self._send_json({"ok": True, "job": saved})
 
         if path == "/api/gitlab/targets":

@@ -1347,7 +1347,7 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
                                 use_skills=True, extra_skills=None, send_email=False, email_to="",
                                 pentest_authorized=False, pentest_authorized_by="",
                                 pentest_targets=None, pentest_mode=None, pentest_only=False,
-                                pentest_allow_any=False, provider="github"):
+                                pentest_allow_any=False, provider="github", return_runner=False):
     init_harness_db()
     run_id = "vh-" + uuid.uuid4().hex[:8]
     from .skills import load_catalog
@@ -1395,7 +1395,8 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
             conn.close()
 
     runner.start()
-    return run_id
+    # Schemaläggaren väntar på körningen; den tas bort ur _active_runners när den är klar.
+    return (run_id, runner) if return_runner else run_id
 
 
 def get_harness_status(run_id):
