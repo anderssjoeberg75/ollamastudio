@@ -56,6 +56,10 @@ def ws_resolve(rel):
     full = os.path.realpath(os.path.join(root, rel))
     if full != root and not full.startswith(root + os.sep):
         raise ValueError("The path is outside the workspace")
+    from .safefs import protected_paths
+    if full in protected_paths():
+        # Inställningsdatabasen och tokenfilen innehåller hemligheter (Issue #192).
+        raise ValueError("Protected file: %s holds Ollama Studio's secrets" % os.path.basename(full))
     return full
 
 
@@ -69,10 +73,14 @@ def ws_list_dir(rel="."):
     if not os.path.isdir(full):
         raise ValueError("Inte en mapp: " + rel)
     dirs, files = [], []
+    from .safefs import protected_paths
+    protected = protected_paths()
     for name in sorted(os.listdir(full)):
         if name in CODE_SKIP_DIRS:
             continue
         p = os.path.join(full, name)
+        if os.path.realpath(p) in protected:
+            continue
         if os.path.isdir(p):
             dirs.append(name + "/")
         else:
