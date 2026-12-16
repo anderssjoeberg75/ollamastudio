@@ -171,8 +171,20 @@ def compute_next_run(interval_hours, run_time="", from_time=None, anchor=None):
     if anchor is not None and anchor > 0:
         if anchor > base_ts:
             return anchor
-        step = interval * 3600
-        return anchor + (int((base_ts - anchor) // step) + 1) * step
+        # Stega i lokal väggklocktid så att 02:00 förblir 02:00 över sommar-/vintertid
+        # (Issue #204). Hoppa först nästan hela vägen för att slippa en lång loop.
+        step = datetime.timedelta(hours=interval)
+        skip = max(0, int((base_ts - anchor) // (interval * 3600)) - 1)
+        cand = datetime.datetime.fromtimestamp(anchor) + skip * step
+        while cand.timestamp() <= base_ts:
+            cand += step
+        if run_time and interval % 24 == 0:
+            try:
+                h, m = (run_time.split(":") + ["0"])[:2]
+                cand = cand.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+            except ValueError:
+                pass
+        return cand.timestamp()
     if run_time:
         try:
             parts = run_time.split(":")
