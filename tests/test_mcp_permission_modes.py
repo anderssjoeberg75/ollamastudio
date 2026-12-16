@@ -71,3 +71,38 @@ class MCPPermissionTests(unittest.TestCase):
         with patch.object(server, "run_command", return_value=(True, "ok")) as run:
             self.assertEqual(server.handle_tool_call("codex_run_command", {"cmd": "pytest"}), "ok")
             run.assert_called_once()
+
+
+class MCPGitlabIssueTests(MCPPermissionTests):
+    """gitlab_create_issue följer behörighetsläget och kräver en GitLab-remote (Issue #191)."""
+
+    def _call(self, provider="gitlab"):
+        info = {"provider": provider, "slug": "grp/proj"}
+        with patch.object(server, "gitlab_create_issue", return_value=(True, "url")) as create, \
+             patch.object(server, "git_remote_info", return_value=info, create=True):
+            try:
+                server.handle_tool_call("gitlab_create_issue", {"title": "t", "description": "d"})
+                refused = False
+            except ValueError:
+                refused = True
+        return refused, create
+
+    def test_refused_unless_full(self):
+        for mode in ("ask", "auto_edit"):
+            with self.subTest(mode=mode):
+                config.settings_set({"code_permission": mode})
+                refused, create = self._call()
+                self.assertTrue(refused)
+                create.assert_not_called()
+
+    def test_full_with_gitlab_remote_creates_in_that_project(self):
+        config.settings_set({"code_permission": "full"})
+        refused, create = self._call()
+        self.assertFalse(refused)
+        self.assertEqual(create.call_args.kwargs.get("project_slug"), "grp/proj")
+
+    def test_full_with_github_remote_refused(self):
+        config.settings_set({"code_permission": "full"})
+        refused, create = self._call(provider="github")
+        self.assertTrue(refused)
+        create.assert_not_called()

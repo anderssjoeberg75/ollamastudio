@@ -14,7 +14,7 @@ import urllib.request
 from ..config import OLLAMA_URL, code_enabled, code_mode, code_workspace_root, setting_bool
 from ..codex.commands import code_run_enabled, run_command
 from ..codex.gitlab import gitlab_create_issue
-from ..codex.gitops import git_status_info
+from ..codex.gitops import git_remote_info, git_status_info
 from ..codex.sandbox import sandbox_info
 from ..codex.workspace import ws_current, ws_edit_file, ws_read_file, ws_write_file
 
@@ -207,10 +207,17 @@ def handle_tool_call(name, args):
         return json.dumps(info, indent=2, ensure_ascii=False)
 
     if name == "gitlab_create_issue":
+        # MCP har ingen godkännandekanal: bara läget full, och bara mot arbetsytans
+        # egen GitLab-remote (Issue #191).
+        if code_mode() != "full":
+            raise ValueError("Codex is in %s mode; MCP issues require full" % code_mode())
+        info = git_remote_info() or {}
+        if info.get("provider") != "gitlab" or not info.get("slug"):
+            raise ValueError("The workspace remote is not a GitLab project")
         title = args.get("title", "")
         desc = args.get("description", "")
         labels = args.get("labels", "security")
-        ok, res = gitlab_create_issue(title, desc, labels=labels)
+        ok, res = gitlab_create_issue(title, desc, labels=labels, project_slug=info["slug"])
         if not ok:
             raise ValueError(f"Error creating issue: {res}")
         return f"Issue created: {res}"
