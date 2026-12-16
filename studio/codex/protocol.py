@@ -545,10 +545,11 @@ def agent_tool_exec(name, args, ctx=None):
             # 1. Batch edits (Issue #59)
             if isinstance(edits, list) and edits:
                 cur = ws_current(path)
-                from .workspace import apply_batch
-                modified, applied, errs = apply_batch(cur, edits)
-                if errs:
-                    return "ERROR: " + "; ".join(errs), {"summary": "valideringsfel i batch"}
+                from .workspace import compute_batch
+                try:
+                    modified, _applied = compute_batch(cur, edits)
+                except ValueError as e:
+                    return "ERROR: %s" % e, {"summary": "valideringsfel i batch"}
                 preview = ws_diff(cur, modified, path) or ("Batch edits (%d stycken)" % len(edits))
                 if not ctx.ask("edit", "edit:" + path, "Ändra i filen %s (%d ändringar)" % (path, len(edits)), preview):
                     return _denied("editing " + path), {"summary": "nekat: " + path, "denied": True}

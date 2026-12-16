@@ -359,6 +359,19 @@ def apply_batch(text, edits):
     return modified, applied_count, errors
 
 
+def compute_batch(cur, edits):
+    """Ren funktion: (nytt innehåll, antal ändringar) för en batch, inklusive CRLF-
+    återställning. Delas av förhandsvisningen och skrivningen (Issue #201)."""
+    modified, applied_count, errors = apply_batch(cur, edits)
+    if errors:
+        raise ValueError("; ".join(errors) + (" (applied %d changes before the error)" % applied_count
+                                              if applied_count else ""))
+    # Issue #46: Bevara CRLF om originalfilen använde det
+    if "\r\n" in cur:
+        modified = modified.replace("\n", "\r\n")
+    return modified, applied_count
+
+
 def ws_edit_file_batch(rel, edits):
     """Applicera en lista med kirurgiska sök-och-ersätt ändringar [{old_text, new_text}, ...]
     i filen sekventiellt i ett enda svep (Issue #46, #58, #59)."""
@@ -370,17 +383,10 @@ def ws_edit_file_batch(rel, edits):
         raise ValueError("No such file: " + rel)
     cur_raw, cur = _read_text_strict(full)
 
-    modified, applied_count, errors = apply_batch(cur, edits)
-
-    if errors:
-        raise ValueError("; ".join(errors) + (" (applied %d changes before the error)" % applied_count if applied_count else ""))
+    modified, applied_count = compute_batch(cur, edits)
 
     if len(modified.encode("utf-8")) > CODE_MAX_EDIT_BYTES:
         raise ValueError("Content too large (>%d B)" % CODE_MAX_EDIT_BYTES)
-
-    # Issue #46: Bevara CRLF om originalfilen använde det
-    if "\r\n" in cur:
-        modified = modified.replace("\n", "\r\n")
 
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(modified)
