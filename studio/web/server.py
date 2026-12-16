@@ -632,7 +632,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             raw_num = data.get("issue_number")
             try:
                 issue_number = int(raw_num)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 return self._send_json({"error": "ogiltigt issue_number"}, 400)
             issue_title = str(data.get("issue_title", "")).strip()
             issue_body = str(data.get("issue_body", "")).strip()
@@ -725,6 +725,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             if not code_toggle_on():   # skisslage funkar utan arbetsyta
                 return self._send_json({"error": "Codex är inte påslagen"}, 400)
             model = _s(data, "model")
+            if not isinstance(data.get("messages") or [], list):
+                return self._send_json({"error": "messages måste vara en lista"}, 400)
             messages = [m for m in (data.get("messages") or [])
                         if isinstance(m, dict) and m.get("content")]
             if not model or not messages:
@@ -775,7 +777,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             else:
                 try:
                     index = int(data.get("index"))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return self._send_json({"ok": False, "error": "index eller "
                                             "backend krävs"}, 400)
                 ok, info = unload_gpu(index)
@@ -856,6 +858,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/chat":
             model = _s(data, "model")
             messages = data.get("messages") or []
+            if not isinstance(messages, list):
+                return self._send_json({"error": "messages måste vara en lista"}, 400)
             if not model or not messages:
                 return self._send_json({"error": "model och messages krävs"}, 400)
             opts = data.get("options")

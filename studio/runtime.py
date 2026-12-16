@@ -44,8 +44,10 @@ def running_on(base, timeout=3):
         return [], "HTTP %s från %s" % (e.code, base)
     except Exception as e:
         return [], "%s (%s)" % (e, base)
-    return ([m for m in (data.get("models") or []) if m.get("name") or m.get("model")],
-            "")
+    if not isinstance(data, dict) or not isinstance(data.get("models") or [], list):
+        return [], "oväntat svar från %s" % base          # en udda backend får inte krascha (Issue #205)
+    return ([m for m in (data.get("models") or [])
+             if isinstance(m, dict) and (m.get("name") or m.get("model"))], "")
 
 
 def model_name(m):

@@ -122,13 +122,22 @@ MCP_TOOLS = [
 ]
 
 
+def _backend_url():
+    """Den konfigurerade primära backenden vid anropet – samma som webb-UI:t (Issue #205)."""
+    from studio import backends
+    try:
+        return (backends.PRIMARY.get("url") or OLLAMA_URL).rstrip("/")
+    except Exception:
+        return OLLAMA_URL.rstrip("/")
+
+
 def handle_tool_call(name, args):
     """Kör det efterfrågade MCP-verktyget."""
     args = args or {}
 
     if name == "ollama_list_models":
         try:
-            req = urllib.request.Request(f"{OLLAMA_URL}/api/tags")
+            req = urllib.request.Request(f"{_backend_url()}/api/tags")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 models = [m.get("name") for m in data.get("models", [])]
@@ -145,7 +154,7 @@ def handle_tool_call(name, args):
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False
             }).encode("utf-8")
-            req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=payload,
+            req = urllib.request.Request(f"{_backend_url()}/api/chat", data=payload,
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
