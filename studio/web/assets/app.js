@@ -3163,7 +3163,23 @@ async function fsGetFile(path, create){
   return await dir.getFileHandle(parts[parts.length-1], {create});
 }
 async function fsRead(path){ const fh=await fsGetFile(path,false); const f=await fh.getFile(); return await f.text(); }
-async function fsWrite(path, content){ const fh=await fsGetFile(path,true); const w=await fh.createWritable(); await w.write(content); await w.close(); }
+// Samma spärr som serverns _ws_guard_write: aldrig i .git/, och aldrig bare-repo-filer
+// i roten av en mapp utan .git – annars kan modellen plantera hooks/config (Issue #187).
+const LOCAL_BARE_GIT = ['head', 'config', 'packed-refs', 'objects', 'refs'];
+async function localWriteBlocked(path){
+  const parts = String(path || '').split(/[\\/]+/).filter(Boolean)
+    .map(p => p.toLowerCase().replace(/[. ]+$/, ''));
+  if(parts.includes('.git')) return true;
+  if(parts.length && LOCAL_BARE_GIT.includes(parts[0])){
+    try{ await localDir.getDirectoryHandle('.git'); return false; }
+    catch(e){ return true; }
+  }
+  return false;
+}
+async function fsWrite(path, content){
+  if(await localWriteBlocked(path)) throw new Error('writing in .git/ is not allowed: ' + path);
+  const fh=await fsGetFile(path,true); const w=await fh.createWritable(); await w.write(content); await w.close();
+}
 async function fsWalk(dir, prefix, out, depth){
   for await (const [name, handle] of dir.entries()){
     if(LOCAL_SKIP.has(name)) continue;
@@ -3279,6 +3295,7 @@ async function execToolLocal(call){
       const content=call.args.content;
       if(!path) return 'ERROR: path missing';
       if(content==null) return 'ERROR: content missing';
+      if(await localWriteBlocked(path)) return 'ERROR: writing in .git/ is not allowed';
       let cur=''; try{ cur = await fsRead(path); }catch(e){}
       const ok = await askLocal('edit', 'write:'+path, 'Write file '+path, previewDiff(cur, content, path));
       if(!ok) return 'DENIED: user refused writing '+path+'. Do not repeat this action.';
@@ -3294,6 +3311,7 @@ async function execToolLocal(call){
       const newText = call.args.new_text!=null ? call.args.new_text : call.args.new;
       if(!path) return 'ERROR: path missing';
       if(!oldText) return 'ERROR: old_text missing — specify the exact text to replace.';
+      if(await localWriteBlocked(path)) return 'ERROR: writing in .git/ is not allowed';
       let cur; try{ cur = await fsRead(path); }catch(e){ return 'ERROR: no file '+path; }
       const hits = cur.split(oldText).length-1;
       if(hits!==1) return 'ERROR: text occurs '+hits+' times in '+path
