@@ -1230,7 +1230,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
             try:
                 server = smtplib.SMTP(smtp_host, smtp_port, timeout=15)
                 if smtp_tls:
-                    server.starttls()
+                    import ssl
+                    server.starttls(context=ssl.create_default_context())   # verifiera certifikatet (Issue #190)
                 if smtp_user and smtp_pass:
                     server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
