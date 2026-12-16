@@ -2620,6 +2620,7 @@ const CODE_MODE_HINTS = {
     + 'commits without asking. Use only in projects you can restore.'
 };
 function updateModeBar(){
+  if(typeof renderTrustChip === 'function') renderTrustChip();
   const bar = document.getElementById('codeModeBar');
   const sel = document.getElementById('codeMode');
   const hint = document.getElementById('codeModeHint');
@@ -4861,7 +4862,12 @@ let _lastFixTokens = {};
 async function pollIssueFix(fixId, repo, issueNumber, btn) {
   try {
     const r = await api(`/api/issue/fix/status/${fixId}`);
-    if (!r.ok) return;
+    if (!r.ok) {
+      // Snurra inte för evigt när statusen inte går att läsa (Issue #198).
+      toast(`Could not read the fix status for #${issueNumber} (HTTP ${r.status})`, 'danger');
+      if (btn) { btn.disabled = false; btn.innerHTML = `<i class="ph ph-wrench"></i> Retry Fix`; }
+      return;
+    }
     const d = await r.json();
     const job = d.job;
     if (!job) return;
@@ -4880,18 +4886,26 @@ async function pollIssueFix(fixId, repo, issueNumber, btn) {
 
     if (job.status === 'running') {
       setTimeout(() => pollIssueFix(fixId, repo, issueNumber, btn), 2000);
-    } else if (job.status === 'completed') {
-      toast(`Issue #${issueNumber} fixed & verified! GitHub issue closed.`, 'success');
-      const card = document.getElementById(`issueCard-${issueNumber}`);
-      if (card) {
-        card.style.transition = 'all 0.5s ease';
-        card.style.opacity = '0.4';
-        card.style.background = 'rgba(34,197,94,0.15)';
-      }
-      if (btn) {
-        btn.disabled = true;
-        btn.className = 'btn small ghost';
-        btn.innerHTML = `✓ Fixed & Tested`;
+    } else if (job.status === 'needs_review' || job.status === 'completed') {
+      // Fixern stänger aldrig issuet: needs_review är dess lyckade slutläge (Issue #198).
+      if (job.test_passed) {
+        toast(`Patch for #${issueNumber} is ready for review (tests passed)`, 'success');
+        const card = document.getElementById(`issueCard-${issueNumber}`);
+        if (card) {
+          card.style.transition = 'all 0.5s ease';
+          card.style.background = 'rgba(34,197,94,0.12)';
+        }
+        if (btn) {
+          btn.disabled = true;
+          btn.className = 'btn small ghost';
+          btn.innerHTML = `✓ Ready for review`;
+        }
+      } else {
+        toast(`Patch for #${issueNumber} needs review – tests failed or no patch was applied`, 'warning');
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = `<i class="ph ph-wrench"></i> Retry Fix`;
+        }
       }
       setTimeout(() => loadGhIssues('open', repo), 3500);
     } else {
@@ -5076,7 +5090,6 @@ function setPreviewDevice(device) {
 }
 
 let currentAgentMode = 'auto';
-let trustWritesActive = false;
 
 function setAgentMode(mode) {
   currentAgentMode = mode;
@@ -5094,20 +5107,33 @@ function setAgentMode(mode) {
   toast('Mode set to ' + mode.toUpperCase());
 }
 
-function toggleTrustWrites() {
-  trustWritesActive = !trustWritesActive;
-  const btn = event && event.currentTarget;
-  if (btn) {
-    if (trustWritesActive) {
-      btn.classList.add('active');
-      btn.innerHTML = '<i class="ph ph-lock-open" style="color:var(--fg)"></i> <span>Trust writes (ON)</span>';
-      toast('Trust writes enabled: file edits will apply automatically');
-    } else {
-      btn.classList.remove('active');
-      btn.innerHTML = '<i class="ph ph-lock"></i> <span>Trust writes</span>';
-      toast('Trust writes disabled');
-    }
+// "Trust writes" styr det riktiga behörighetsläget: auto_edit (filändringar utan fråga)
+// eller ask. Chipet speglar cfg.code_mode (Issue #198).
+async function toggleTrustWrites() {
+  const next = (cfg.code_mode === 'auto_edit' || cfg.code_mode === 'full') ? 'ask' : 'auto_edit';
+  try {
+    const r = await api('/api/agent/mode', {method: 'POST', headers: headers(true),
+      body: JSON.stringify({mode: next})});
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'could not save');
+    cfg.code_mode = next;
+    const sel = document.getElementById('codeMode');
+    if (sel) sel.value = next;
+    if (typeof updateModeBar === 'function') updateModeBar();
+    renderTrustChip();
+    toast(next === 'ask' ? 'Trust writes off – every file edit asks first'
+                         : 'Trust writes on – file edits apply without asking (commands still ask)');
+  } catch (e) {
+    toast('Could not change mode: ' + e.message, true);
   }
+}
+function renderTrustChip() {
+  const btn = document.getElementById('trustWritesChip');
+  if (!btn) return;
+  const on = cfg.code_mode === 'auto_edit' || cfg.code_mode === 'full';
+  btn.classList.toggle('active', on);
+  btn.innerHTML = on ? '<i class="ph ph-lock-open" style="color:var(--fg)"></i> <span>Trust writes (ON)</span>'
+                     : '<i class="ph ph-lock"></i> <span>Trust writes</span>';
 }
 
 function popoutPreview() {
