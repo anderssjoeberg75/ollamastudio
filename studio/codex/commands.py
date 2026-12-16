@@ -69,12 +69,61 @@ def _inside_workspace(arg):
         return False
 
 
-def _extra_args_allowed(tool, args):
-    """Sant om varje extra argument är en vitlistad flagga eller en sökväg i arbetsytan."""
+# Issue #189: positionella argument tolkas per verktyg. Verktyg som saknas här
+# (make, npm, …) får inga extra positionella argument alls – "make test deploy"
+# skulle annars köra målet deploy utan godkännande.
+_POSITIONAL = {"pytest": "path", "flake8": "path", "ruff": "ruff", "unittest": "module",
+               "go": "gopkg", "cargo": "testname"}
+_MODULE_RE = re.compile(r"[A-Za-z_][\w]*(\.[A-Za-z_][\w]*)*")
+_TESTNAME_RE = re.compile(r"[A-Za-z0-9_:]+")
+
+
+def _existing_in_workspace(arg):
+    root = code_workspace_root()
+    return bool(root) and _inside_workspace(arg) and os.path.exists(os.path.join(os.path.realpath(root), arg))
+
+
+def _positional_allowed(tool, arg, index):
+    kind = _POSITIONAL.get(tool)
+    if kind == "path":
+        return _existing_in_workspace(arg.split("::", 1)[0])        # pytest-nod-id: fil::Klass::test
+    if kind == "ruff":
+        return arg == "check" if index == 0 else _existing_in_workspace(arg)
+    if kind == "module":
+        if index == 0 and arg == "discover":
+            return True
+        if _existing_in_workspace(arg):
+            return True
+        if not _MODULE_RE.fullmatch(arg):
+            return False
+        rel = arg.replace(".", "/")
+        parts = rel.split("/")
+        # tests.test_a, tests.test_a.Klass.test_x → någon prefixdel måste vara en fil/ett paket här
+        return any(_existing_in_workspace("/".join(parts[:n]) + ".py")
+                   or _existing_in_workspace(os.path.join("/".join(parts[:n]), "__init__.py"))
+                   for n in range(len(parts), 0, -1))
+    if kind == "gopkg":
+        if arg in (".", "./..."):
+            return True
+        if not arg.startswith("./"):
+            return False
+        base = arg[2:]
+        base = base[:-4] if base.endswith("/...") else base
+        return _existing_in_workspace(base or ".")
+    if kind == "testname":
+        return bool(_TESTNAME_RE.fullmatch(arg))
+    return False
+
+
+def _extra_args_allowed(tool, args, positional=0):
+    """Sant om varje extra argument är en vitlistad flagga eller ett tillåtet positionellt
+    argument för just det verktyget."""
     flags = ALLOWED_FLAGS.get(tool, {})
     i = 0
     while i < len(args):
         arg = args[i]
+        if arg.startswith("@"):
+            return False                     # argumentfil – innehållet är okontrollerat
         if arg.startswith("-"):
             name, eq, value = arg.partition("=")
             kind = flags.get(name)
@@ -91,8 +140,10 @@ def _extra_args_allowed(tool, args):
                     value = args[i]
                 if kind == _PATH and not _inside_workspace(value):
                     return False
-        elif "=" in arg or not _inside_workspace(arg):
-            return False
+        else:
+            if "=" in arg or not _positional_allowed(tool, arg, positional):
+                return False
+            positional += 1
         i += 1
     return True
 
@@ -157,10 +208,14 @@ def code_run_allowed(cmd):
         # "verktyg *" i listan är ett uttryckligt val att tillåta alla argument.
         if wildcard or not extra_args:
             return True
-        tool = atoks[0].lower()
+        tool, rest = atoks[0].lower(), atoks[1:]
         if tool in ("python", "python3") and len(atoks) >= 3 and atoks[1] == "-m":
-            tool = atoks[2].lower()
-        if _extra_args_allowed(tool, extra_args):
+            tool, rest = atoks[2].lower(), atoks[3:]
+        if tool in ("go", "cargo") and rest[:1] == ["test"]:
+            rest = rest[1:]                  # "test" är kommandot, inte ett argument
+        # Positionella argument redan i allowlist-posten (t.ex. "ruff check") räknas med.
+        offset = len([t for t in rest if not t.startswith("-")])
+        if _extra_args_allowed(tool, extra_args, offset):
             return True
     return False
 
