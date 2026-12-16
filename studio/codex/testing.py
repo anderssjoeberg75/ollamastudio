@@ -6,6 +6,8 @@ koden fungerar och att inga regressioner introducerats.
 """
 import os
 import subprocess
+
+from .proc import run_killable
 from ..config import code_workspace_root
 from .commands import code_run_enabled, safe_env
 from .sandbox import run_in_sandbox, sandbox_enabled
@@ -94,15 +96,8 @@ def run_project_tests(root=None, timeout=120):
         return False, "Ingen betrodd sökväg för testkommandon", ""
 
     try:
-        p = subprocess.run(
-            cmd,
-            cwd=workspace,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-            stdin=subprocess.DEVNULL
-        )
+        # Egen processgrupp: en timeout dödar även det testerna startat (Issue #199).
+        p = run_killable(cmd, cwd=workspace, timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
         return False, f"Testkörning avbröts (timeout efter {timeout}s)", ""
     except Exception as e:

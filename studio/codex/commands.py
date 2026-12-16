@@ -7,6 +7,8 @@ import re
 import shlex
 import subprocess
 
+from .proc import run_killable
+
 from ..config import code_enabled, code_workspace_root, setting_bool, setting_str
 
 
@@ -249,9 +251,8 @@ def run_command(cmd, force=False):
                               output_cap=CODE_RUN_OUTPUT_CAP, allowed_root=root)
 
     try:
-        p = subprocess.run(toks, cwd=root, capture_output=True, text=True,
-                           timeout=code_run_timeout(), env=env,
-                           stdin=subprocess.DEVNULL)
+        # Egen processgrupp: en timeout dödar hela processträdet (Issue #199).
+        p = run_killable(toks, cwd=root, timeout=code_run_timeout(), env=env)
     except subprocess.TimeoutExpired:
         return False, "The command was aborted (timeout after %ds)" % code_run_timeout()
     except FileNotFoundError:

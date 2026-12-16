@@ -10,7 +10,7 @@ class TestProjectTesting(unittest.TestCase):
     def test_disabled_execution_does_not_discover_or_run_commands(self):
         with patch("studio.codex.testing.code_run_enabled", return_value=False, create=True), \
              patch("studio.codex.testing.find_test_runner") as find, \
-             patch("studio.codex.testing.subprocess.run") as run:
+             patch("studio.codex.testing.run_killable") as run:
             passed, summary, _ = run_project_tests("/dummy/project")
         self.assertIsNone(passed)
         find.assert_not_called()
@@ -27,7 +27,7 @@ class TestProjectTesting(unittest.TestCase):
              patch("studio.codex.testing.sandbox_enabled", return_value=True, create=True), \
              patch("studio.codex.testing.find_test_runner", return_value=(["python3", "-m", "pytest", "-q"], "python_pytest")), \
              patch("studio.codex.testing.run_in_sandbox", return_value=(False, "Docker unavailable"), create=True) as sandbox, \
-             patch("studio.codex.testing.subprocess.run") as run:
+             patch("studio.codex.testing.run_killable") as run:
             passed, summary, _ = run_project_tests("/dummy/project")
         self.assertFalse(passed)
         self.assertIn("Docker unavailable", summary)
@@ -53,7 +53,7 @@ class TestProjectTesting(unittest.TestCase):
                  patch("studio.codex.testing.sandbox_enabled", return_value=False), \
                  patch("studio.codex.testing.find_test_runner", return_value=(["python3", "-m", "pytest"], "python_pytest")), \
                  patch("studio.codex.testing.safe_env", return_value={"PATH": os.pathsep.join([repo_bin, ".", "/usr/bin"])}), \
-                 patch("studio.codex.testing.subprocess.run", return_value=MagicMock(returncode=0, stdout="ok", stderr="")) as run:
+                 patch("studio.codex.testing.run_killable", return_value=MagicMock(returncode=0, stdout="ok", stderr="")) as run:
                 run_project_tests(root)
             self.assertEqual(run.call_args.kwargs["env"]["PATH"], "/usr/bin")
 
@@ -63,7 +63,7 @@ class TestProjectTesting(unittest.TestCase):
                  patch("studio.codex.testing.sandbox_enabled", return_value=False), \
                  patch("studio.codex.testing.find_test_runner", return_value=(["python3", "-m", "pytest"], "python_pytest")), \
                  patch("studio.codex.testing.safe_env", return_value={"PATH": "."}), \
-                 patch("studio.codex.testing.subprocess.run") as run:
+                 patch("studio.codex.testing.run_killable") as run:
                 passed, _, _ = run_project_tests(root)
             self.assertFalse(passed)
             run.assert_not_called()
@@ -88,7 +88,7 @@ class TestProjectTesting(unittest.TestCase):
     @patch("studio.codex.testing.code_run_enabled", return_value=True)
     @patch("studio.codex.testing.sandbox_enabled", return_value=False)
     @patch("studio.codex.testing.find_test_runner", return_value=(["pytest", "-q"], "python_pytest"))
-    @patch("subprocess.run")
+    @patch("studio.codex.testing.run_killable")
     def test_run_project_tests_success(self, mock_sub, mock_find, mock_sandbox, mock_enabled):
         mock_sub.return_value = MagicMock(returncode=0, stdout="312 passed in 12s", stderr="")
         passed, summary, details = run_project_tests("/dummy/project")
@@ -98,7 +98,7 @@ class TestProjectTesting(unittest.TestCase):
     @patch("studio.codex.testing.code_run_enabled", return_value=True)
     @patch("studio.codex.testing.sandbox_enabled", return_value=False)
     @patch("studio.codex.testing.find_test_runner", return_value=(["pytest", "-q"], "python_pytest"))
-    @patch("subprocess.run")
+    @patch("studio.codex.testing.run_killable")
     def test_run_project_tests_failure(self, mock_sub, mock_find, mock_sandbox, mock_enabled):
         mock_sub.return_value = MagicMock(returncode=1, stdout="1 failed, 311 passed in 12s", stderr="")
         passed, summary, details = run_project_tests("/dummy/project")
