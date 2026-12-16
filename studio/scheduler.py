@@ -954,6 +954,52 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
     issue-text i ett publikt repo kan annars skrivas av vem som helst. Varje fix görs
     på en egen gren från en ren arbetsyta, testas, och pushas som PR/MR först när
     testerna gått igenom. Issuet stängs inte här – det gör PR:en när den mergas."""
+    from .codex import gitops
+
+    try:
+        provider = _provider_for(project_slug, provider)
+    except ValueError as e:
+        return 0, [str(e)]
+    issues = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider)
+    login = _token_login(provider) if issues else ""
+    issues = [i for i in (issues or [])
+              if STUDIO_ISSUE_LABEL in [str(l) for l in (i.get("labels") or [])]
+              and login and _issue_author(i) == login]
+    if not issues:
+        return 0, []
+    base_branch = gitops.git_current_branch()
+    if not base_branch or base_branch == "HEAD":
+        return 0, ["Ingen utcheckad gren – auto-fix hoppades över"]
+    rc, base_commit, err = gitops._git(["rev-parse", "HEAD"])
+    if rc != 0 or not base_commit:
+        return 0, ["Kunde inte läsa HEAD – auto-fix hoppades över: %s" % err]
+
+    # Issue #193: allt sker i en egen worktree från den committade basen. Användarens
+    # checkout (osparade ändringar, andra filer) rörs aldrig, och bara agentens
+    # ändringar kan hamna i committen.
+    import shutil
+    import tempfile
+    from .config import workspace_override
+    clone = code_workspace_root()
+    holder = tempfile.mkdtemp(prefix="ollama-studio-fix-")
+    worktree = os.path.join(holder, "wt")
+    rc, _out, err = gitops._git(["worktree", "add", "--detach", worktree, base_commit])
+    if rc != 0:
+        shutil.rmtree(holder, ignore_errors=True)
+        return 0, ["Kunde inte skapa en isolerad arbetskopia – auto-fix hoppades över: %s" % err]
+    try:
+        with workspace_override(worktree):
+            return _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commit,
+                                        status_cb=status_cb, base_url=base_url)
+    finally:
+        gitops._git(["worktree", "remove", "--force", worktree], cwd=clone)
+        gitops._git(["worktree", "prune"], cwd=clone)
+        shutil.rmtree(holder, ignore_errors=True)
+
+
+def _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commit, status_cb=None,
+                         base_url=None):
+    """Själva fix-loopen; körs med arbetsytan pekad på en isolerad worktree."""
     from .codex.router import select_best_model_for_task
     from .codex import gitops
     from .codex import testing
@@ -967,24 +1013,7 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
 
     def discard_changes():
         git("reset", "--hard", "-q", "HEAD")
-        git("clean", "-fdq")
-
-    try:
-        provider = _provider_for(project_slug, provider)
-    except ValueError as e:
-        return 0, [str(e)]
-    issues = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider)
-    login = _token_login(provider) if issues else ""
-    issues = [i for i in (issues or [])
-              if STUDIO_ISSUE_LABEL in [str(l) for l in (i.get("labels") or [])]
-              and login and _issue_author(i) == login]
-    if not issues:
-        return 0, []
-    if dirty():
-        return 0, ["Arbetsytan har osparade ändringar – auto-fix hoppades över"]
-    base_branch = gitops.git_current_branch()
-    if not base_branch or base_branch == "HEAD":
-        return 0, ["Ingen utcheckad gren – auto-fix hoppades över"]
+        git("clean", "-fdq")             # bara i den egna worktreen – aldrig användarens klon
 
     # Hämta installerade lokala modeller för att ge till routern
     installed_local = []
@@ -1111,9 +1140,9 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
         except Exception as e:
             errors.append("Issue #%s: %s" % (iid, e))
         finally:
-            # Nästa issue börjar alltid från ren bas-gren (Issue #127).
+            # Nästa issue börjar alltid från den rena basen (Issue #127).
             discard_changes()
-            git("checkout", "-q", base_branch)
+            git("checkout", "-q", "--detach", base_commit)
             discard_changes()
 
     return resolved_count, errors
