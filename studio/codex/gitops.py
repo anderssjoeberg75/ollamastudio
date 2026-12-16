@@ -27,7 +27,32 @@ _GIT_HARDEN = [
     "-c", "protocol.ext.allow=never",
     "-c", "core.pager=cat",
     "-c", "diff.external=",
+    # Inget i repots konfiguration får starta program på värden (Issue #186).
+    "-c", "commit.gpgSign=false",
+    "-c", "tag.gpgSign=false",
+    "-c", "credential.helper=",
+    "-c", "core.sshCommand=ssh",
+    "-c", "core.attributesFile=/dev/null",
 ]
+
+# Drivrutiner som .gitattributes kan koppla till godtyckliga kommandon.
+_DRIVER_KEYS_RE = r"^(filter|diff|merge)\..*\.(clean|smudge|process|textconv|command|driver)$"
+
+
+def _driver_overrides(root, env):
+    """`-c <nyckel>=` för varje filter-/diff-/merge-drivrutin som konfigurationen definierar
+    (även via include). Ett tomt värde stänger av drivrutinen. Att läsa konfigurationen
+    startar inga program, så det görs med vanlig git."""
+    try:
+        p = subprocess.run(["git"] + _GIT_HARDEN + ["config", "--includes", "--name-only",
+                                                    "--get-regexp", _DRIVER_KEYS_RE],
+                           cwd=root, capture_output=True, text=True, timeout=10, env=env)
+    except Exception:
+        return []
+    out = []
+    for key in sorted(set((p.stdout or "").split())):
+        out += ["-c", key + "="]
+    return out
 
 
 def _git(args, timeout=30, extra_env=None, cwd=None):
@@ -41,13 +66,14 @@ def _git(args, timeout=30, extra_env=None, cwd=None):
     env["GIT_TERMINAL_PROMPT"] = "0"   # fråga aldrig efter lösenord interaktivt
     env["GCM_INTERACTIVE"] = "never"   # förhindra interaktiva dialoger från Git Credential Manager
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_ATTR_NOSYSTEM"] = "1"
     # Leta aldrig upp ett föräldrarepo ovanför arbetsytan (Issue #148).
     env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.realpath(root))
     if extra_env:
         env.update(extra_env)
     try:
-        p = subprocess.run(["git"] + _GIT_HARDEN + list(args), cwd=root, capture_output=True, text=True,
-                           timeout=timeout, env=env)
+        p = subprocess.run(["git"] + _GIT_HARDEN + _driver_overrides(root, env) + list(args), cwd=root,
+                           capture_output=True, text=True, timeout=timeout, env=env)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except subprocess.TimeoutExpired:
         return 1, "", "git took too long (timeout)"
