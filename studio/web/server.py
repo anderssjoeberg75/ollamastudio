@@ -59,7 +59,7 @@ from studio.huggingface_bridge import HF, HF_SEARCH_LIMIT
 from studio.memory import (
     _mem0_call, _mem0_items, _mem0_scope, mem0_add, mem0_clear, mem0_context,
     mem0_delete, mem0_delete_request, mem0_list, mem0_search)
-from studio.models import model_search
+from studio.models import model_search, ollama_library_all
 from studio.selfupdate import _restart_process, self_update
 from studio.sysinfo import gather_system
 from studio.training import TRAIN, train_job_current, train_status
@@ -297,6 +297,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 info = TRAIN.inspect_jsonl(text)
                 info["path"] = rel
                 return self._send_json(info)
+
+            if path == "/api/library":
+                # Alla modeller som går att hämta till Ollama (cachat, med reservlista).
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                force = q.get("refresh", ["0"])[0] in ("1", "true")
+                return self._send_json(ollama_library_all(force=force))
 
             if path == "/api/search":
                 # Ett sökfält för allt: Ollamas bibliotek + Hugging Face.

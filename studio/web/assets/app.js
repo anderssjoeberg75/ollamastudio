@@ -36,6 +36,7 @@ function applyPrefs(){
   // Dölj-filtret i "Upptäck / Installera"
   hideTooBig = (P.hide_too_big === '1' || P.hide_too_big === true);
   renderCatalog();
+  loadLibrary(false);
   // Modeller/GPU sätts av populate-funktionerna som läser uiPrefs
   populateChatModels(); populateBackends(); populateCodeModels();
   if(typeof updateChatWarning==='function') updateChatWarning();
@@ -466,23 +467,56 @@ function hardwareCapacityBytes(){
   const ram = systemRamBytes();
   return maxGpuVramBytes() + Math.floor(ram * 0.85);
 }
-function fitsHardware(it){
-  const cap = hardwareCapacityBytes(), need = estModelBytes(it) * 1.15;
-  if(!(cap > 0 && need > 0)) return true;
-  return need <= cap;
+function hwInfo(){ return {vram: maxGpuVramBytes(), ram: systemRamBytes()}; }
+
+/* MODELFIT:BEGIN – rena funktioner för hårdvarufiltret; testas i node (tests/test_model_fit_js.py) */
+const FIT_OVERHEAD = 1.15;       // KV-cache och körtid utöver själva vikterna
+// 'gpu'  = ryms helt i GPU-minnet (optimalt med GPU)
+// 'cpu'  = ingen GPU, men ryms bekvämt i RAM (optimalt utan GPU)
+// 'slow' = ryms bara om delar körs på CPU / i swapnära RAM – fungerar men långsamt
+// 'no'   = ryms inte alls;  'unknown' = storlek eller hårdvara okänd
+function variantFit(estBytes, hw){
+  const need = (estBytes || 0) * FIT_OVERHEAD;
+  const vram = (hw && hw.vram) || 0, ram = (hw && hw.ram) || 0;
+  if(!need || !(vram || ram)) return 'unknown';
+  if(vram && need <= vram) return 'gpu';
+  if(!vram && need <= ram * 0.75) return 'cpu';
+  if(need <= vram + ram * 0.85) return 'slow';
+  return 'no';
 }
+function isOptimalFit(fit){ return fit === 'gpu' || fit === 'cpu'; }
+function variantsWithFit(m, hw){
+  return (m.variants || []).filter(v=>v.est_bytes).map(v=>Object.assign({fit: variantFit(v.est_bytes, hw)}, v));
+}
+// En modell körs optimalt om minst en storleksvariant gör det. Molnmodeller körs inte lokalt.
+// Okänd storlek döljs inte – det går inte att avgöra.
+function modelRunsOptimally(m, hw, fallbackBytes){
+  if(m.cloud_only) return false;
+  const vs = variantsWithFit(m, hw);
+  if(vs.length) return vs.some(v=>isOptimalFit(v.fit));
+  const fit = variantFit(fallbackBytes, hw);
+  return fit === 'unknown' || isOptimalFit(fit);
+}
+// Den största varianten som körs optimalt – bäst kvalitet utan att bli långsam.
+function bestVariant(m, hw){
+  const ok = variantsWithFit(m, hw).filter(v=>isOptimalFit(v.fit));
+  if(!ok.length) return null;
+  return ok.reduce((a, b)=> b.est_bytes > a.est_bytes ? b : a);
+}
+/* MODELFIT:END */
+
+function fitsHardware(it){
+  if(!hardwareCapacityBytes()) return true;
+  return modelRunsOptimally(it, hwInfo(), estModelBytes(it));
+}
+const FIT_TEXT = {gpu:'≈ runs fully on your GPU', cpu:'≈ fits in RAM (no GPU)',
+                  slow:'≈ runs partially on CPU (slower)', no:'⚠ too large for your hardware'};
+const FIT_COLOR = {gpu:'var(--fg);font-weight:600', cpu:'var(--fg);font-weight:600',
+                   slow:'var(--amber)', no:'var(--danger)'};
 function fitLabel(it){
-  const need = estModelBytes(it) * 1.15;
-  if(!need) return '';
-  const vram = maxGpuVramBytes(), cap = hardwareCapacityBytes();
-  if(!cap) return '';
-  if(vram > 0 && need <= vram)
-    return '  ·  <span style="color:var(--fg);font-weight:600">≈ fits your GPU</span>';
-  if(need <= cap)
-    return vram
-      ? '  ·  <span style="color:var(--amber)">≈ runs partially on CPU (slower)</span>'
-      : '  ·  <span style="color:var(--amber)">≈ runs on CPU (slower)</span>';
-  return '  ·  <span style="color:var(--danger)">⚠ too large for your hardware</span>';
+  const fit = variantFit(estModelBytes(it), hwInfo());
+  if(!FIT_TEXT[fit]) return '';
+  return '  ·  <span style="color:'+FIT_COLOR[fit]+'">'+FIT_TEXT[fit]+'</span>';
 }
 function hardwareSummary(){
   const vram = maxGpuVramBytes(), ram = systemRamBytes();
@@ -492,7 +526,11 @@ function hardwareSummary(){
   return parts.join(' + ');
 }
 function isInstalled(pull){
-  return installed.has(pull) || installed.has(pull.split(':')[0]+':latest');
+  return installed.has(pull) || (!pull.includes(':') && installed.has(pull+':latest'));
+}
+function anyVariantInstalled(it){
+  return isInstalled(it.pull) || (it.variants||[]).some(v=>isInstalled(v.pull))
+    || [...installed].some(n=>n.split(':')[0] === it.pull);
 }
 function sourceChip(source){
   return source === 'hf'
@@ -500,19 +538,44 @@ function sourceChip(source){
     : '<span class="chip">Ollama</span>';
 }
 
+function variantChips(it){
+  const hw = hwInfo(), known = hardwareCapacityBytes() > 0;
+  let vs = (it.variants || []).map(v=>Object.assign({fit: v.est_bytes ? variantFit(v.est_bytes, hw) : 'unknown'}, v));
+  if(hideTooBig && known) vs = vs.filter(v=>v.fit === 'unknown' || isOptimalFit(v.fit));
+  if(!vs.length) return '';
+  return '<div class="variants">' + vs.map(v=>{
+    const size = v.est_bytes ? ' · ~'+humanSize(v.est_bytes) : '';
+    const done = isInstalled(v.pull);
+    const cls = 'vchip fit-' + (known ? v.fit : 'unknown') + (done ? ' done' : '');
+    const title = (known && FIT_TEXT[v.fit]) ? FIT_TEXT[v.fit] : 'Size estimate unavailable';
+    return done
+      ? '<span class="'+cls+'" title="Installed">✓ '+esc(v.tag)+size+'</span>'
+      : '<button class="'+cls+'" title="'+esc(title)+'" onclick="startPull('+jsArg(v.pull)+')">↓ '
+        + esc(v.tag)+size+'</button>';
+  }).join('') + '</div>';
+}
+
 function modelCard(it, index){
-  const done = isInstalled(it.pull);
+  const best = (it.variants && it.variants.length) ? bestVariant(it, hwInfo()) : null;
+  const target = best ? best.pull : it.pull;
+  const done = it.variants ? anyVariantInstalled(it) && isInstalled(target) : isInstalled(it.pull);
   const buttons = [];
   if(it.source === 'hf')
     buttons.push('<button class="btn ghost small" onclick="hfToggleQuants('+index+')">Variants</button>');
   buttons.push(done
     ? '<span class="installed">✓ Installed</span>'
-    : '<button class="btn accent" onclick="startPull('+jsArg(it.pull)+')">↓ Install</button>');
+    : (it.cloud_only
+        ? '<button class="btn ghost" title="Runs on Ollama\'s cloud – requires ollama signin" onclick="startPull('
+          + jsArg(it.pull)+')">☁ Add</button>'
+        : '<button class="btn accent" title="'+esc(best ? 'Largest variant that runs optimally here' : '')
+          + '" onclick="startPull('+jsArg(target)+')">↓ Install'+(best ? ' '+esc(best.tag) : '')+'</button>'));
 
   const bits = [];
   if(it.size) bits.push('Size: '+esc(it.size)+fitLabel(it));
-  else if(estModelBytes(it)) bits.push('Estimated size: ~'+humanSize(estModelBytes(it))+fitLabel(it));
-  if(it.sizes && it.sizes.length) bits.push('Variants: '+esc(it.sizes.join(', ')));
+  else if(!it.variants && estModelBytes(it)) bits.push('Estimated size: ~'+humanSize(estModelBytes(it))+fitLabel(it));
+  if(it.sizes && it.sizes.length && !it.variants) bits.push('Variants: '+esc(it.sizes.join(', ')));
+  if(it.variants && !it.variants.length && !it.cloud_only) bits.push('Size not listed');
+  if(it.pulls) bits.push(compactNumber(it.pulls)+' pulls');
   if(it.downloads) bits.push(it.downloads.toLocaleString('en-US')+' downloads');
   if(it.likes) bits.push('♥ '+it.likes);
 
@@ -521,14 +584,17 @@ function modelCard(it, index){
       + esc(it.name || it.pull) + '</a>'
     : esc(it.name || it.pull);
 
+  const caps = (it.capabilities || []).map(c=>'<span class="chip cap">'+esc(c)+'</span>').join('')
+    + (it.cloud_only ? '<span class="chip cloud">☁ cloud only</span>' : (it.cloud ? '<span class="chip cloud">☁ cloud too</span>' : ''));
   return '<div class="card"><div class="top"><div>'
     + '<h3>'+title+(searchResults ? sourceChip(it.source) : '')
-    + (it.tag ? '<span class="chip">'+esc(it.tag)+'</span>' : '')
-    + '<span class="pull-name">'+esc(it.pull)+'</span></h3>'
+    + (it.tag ? '<span class="chip">'+esc(it.tag)+'</span>' : '') + caps
+    + ((it.name && it.name !== it.pull) ? '<span class="pull-name">'+esc(it.pull)+'</span>' : '') + '</h3>'
     + (it.desc ? '<div class="desc">'+esc(it.desc)+'</div>' : '')
     + (it.gated ? '<div class="hf-gated">⚠ Requires approval on Hugging Face (gated) – '
         + 'Ollama cannot download it without access.</div>' : '')
     + (bits.length ? '<div class="meta">'+bits.join('  ·  ')+'</div>' : '')
+    + variantChips(it)
     + '</div><div style="display:flex;gap:8px;align-items:center">'+buttons.join('')+'</div></div>'
     + (it.source === 'hf' ? '<div class="hf-quants" id="hfq'+index+'" style="display:none"></div>' : '')
     + '</div>';
@@ -537,6 +603,55 @@ function modelCard(it, index){
 let searchResults = null;
 let hfModels = [];
 let hideTooBig = false;
+// Hela Ollama-biblioteket (ollama.com/library) – den inbyggda katalogen tills det laddats.
+let LIBRARY = CATALOG.map(it=>Object.assign({source:'ollama'}, it));
+let libraryInfo = {source: 'builtin', loading: true};
+
+function compactNumber(n){
+  if(n >= 1e9) return (n/1e9).toFixed(1).replace(/\.0$/,'')+'B';
+  if(n >= 1e6) return (n/1e6).toFixed(1).replace(/\.0$/,'')+'M';
+  if(n >= 1e3) return (n/1e3).toFixed(1).replace(/\.0$/,'')+'K';
+  return String(n);
+}
+async function loadLibrary(refresh){
+  libraryInfo = {source: libraryInfo.source, loading: true};
+  renderLibraryHint();
+  try{
+    const r = await api('/api/library' + (refresh ? '?refresh=1' : ''), {headers: headers(false)});
+    const d = await r.json();
+    if(r.ok && Array.isArray(d.models) && d.models.length){
+      LIBRARY = d.models;
+      libraryInfo = {source: d.source, fetched_at: d.fetched_at};
+    }else{
+      libraryInfo = {source: 'builtin', error: d.error || ('HTTP '+r.status)};
+    }
+  }catch(e){
+    libraryInfo = {source: 'builtin', error: e.message};
+  }
+  if(searchResults) mergeLibraryIntoSearch();
+  renderCatalog();
+}
+function renderLibraryHint(){
+  const el = document.getElementById('libraryHint');
+  if(!el) return;
+  if(libraryInfo.loading){ el.textContent = 'Loading the full Ollama library…'; return; }
+  el.innerHTML = libraryInfo.source === 'ollama.com'
+    ? LIBRARY.length + ' models available from ollama.com · <a onclick="loadLibrary(true)">refresh</a>'
+    : 'Could not reach ollama.com' + (libraryInfo.error ? ' ('+esc(libraryInfo.error)+')' : '')
+      + ' – showing the built-in list · <a onclick="loadLibrary(true)">try again</a>';
+}
+function libraryMatches(q){
+  const needle = q.toLowerCase();
+  return LIBRARY.filter(it=>[it.pull, it.name, it.tag, it.desc, (it.capabilities||[]).join(' ')]
+      .join(' ').toLowerCase().includes(needle));
+}
+// Lokala träffar ur hela biblioteket först, sedan serverns träffar som inte redan finns med.
+function mergeLibraryIntoSearch(){
+  if(!searchResults) return;
+  const local = libraryMatches(searchResults.query || '');
+  const known = new Set(local.map(it=>it.pull));
+  searchResults.library = local.concat((searchResults.library || []).filter(it=>!known.has(it.pull)));
+}
 
 function toggleFitFilter(){
   hideTooBig = document.getElementById('fitOnly').checked;
@@ -572,8 +687,8 @@ function renderCatalog(){
   const list = document.getElementById('catalogList');
   updateFitHint();
   const searching = !!searchResults;
-  const lib = searching ? (searchResults.library || [])
-                        : CATALOG.map(it=>Object.assign({source:'ollama'}, it));
+  renderLibraryHint();
+  const lib = searching ? (searchResults.library || []) : LIBRARY;
   const hf = searching ? (searchResults.hf || []) : [];
   const keptLib = hideTooBig ? lib.filter(fitsHardware) : lib;
   const keptHf  = hideTooBig ? hf.filter(fitsHardware)  : hf;
@@ -584,7 +699,7 @@ function renderCatalog(){
            + keptHf.map((it,i)=>modelCard(it, i)).join('');
   if(!keptLib.length && !keptHf.length){
     html = hidden
-      ? '<div class="empty">All results are too large for this machine. '
+      ? '<div class="empty">None of the results run optimally on this computer. '
         + '<a onclick="showTooBig()" style="color:var(--accent-hov);cursor:pointer">Show them anyway</a></div>'
       : (searching
           ? '<div class="empty">No models matched the search. Try a shorter keyword, '
@@ -592,7 +707,7 @@ function renderCatalog(){
           : '<div class="empty">No models to display.</div>');
   }else if(hidden){
     html += '<div class="hidden-note">' + hidden + (hidden === 1 ? ' model hidden' : ' models hidden')
-          + ' that do not fit your hardware · '
+          + ' that do not run optimally on this computer · '
           + '<a onclick="showTooBig()">show anyway</a></div>';
   }
   list.innerHTML = html;
@@ -614,11 +729,8 @@ function onSearchInput(){
 async function runSearch(q){
   const hint = document.getElementById('searchHint');
   const seq = ++searchSeq;
-  // Katalogträffarna finns redan i webbläsaren – visa dem direkt, fyll på sedan.
-  const needle = q.toLowerCase();
-  searchResults = {library: CATALOG.filter(it=>
-      (it.pull+' '+it.name+' '+it.tag+' '+it.desc).toLowerCase().includes(needle))
-      .map(it=>Object.assign({source:'ollama'}, it)), hf: []};
+  // Hela biblioteket finns redan i webbläsaren – visa träffarna direkt, fyll på med Hugging Face sedan.
+  searchResults = {query: q, library: libraryMatches(q), hf: []};
   renderCatalog();
   hint.textContent = 'Searching Ollama library and Hugging Face…';
   try{
@@ -626,8 +738,9 @@ async function runSearch(q){
     const d = await r.json();
     if(seq !== searchSeq) return;
     if(!r.ok || d.error) throw new Error(d.error || ('HTTP '+r.status));
-    searchResults = d;
-    const lib = (d.library||[]).length, hf = (d.hf||[]).length;
+    searchResults = Object.assign(d, {query: q});
+    mergeLibraryIntoSearch();
+    const lib = (searchResults.library||[]).length, hf = (d.hf||[]).length;
     hint.textContent = (lib+hf)
       ? ((lib+hf)+' results · '+lib+' in Ollama library, '+hf+' on Hugging Face')
       : 'No results.';
