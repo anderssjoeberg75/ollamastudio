@@ -2054,6 +2054,7 @@ async function loadSettingsForm(){
   chk('stMcpEnabled', s.mcp_enabled);
   set('stRunAllow', s.code_run_allowlist);
   set('stRunTimeout', s.code_run_timeout);
+  set('stAgents', s.agent_parallelism);
   const cg = document.getElementById('stCodeGit');
   if(cg){
     if(!s.code_toggle){ cg.textContent = 'Status: disabled – enable Codex to use it.'; }
@@ -2423,6 +2424,7 @@ function collectSettings(){
     mcp_enabled: on('stMcpEnabled'),
     code_run_allowlist: (document.getElementById('stRunAllow')||{}).value||'',
     code_run_timeout: val('stRunTimeout'),
+    agent_parallelism: val('stAgents'),
     code_permission: val('stCodePerm'),
     code_max_steps: val('stCodeSteps'),
     code_ctx: val('stCodeCtx'),
