@@ -108,7 +108,12 @@ def normalize_name(text):
 def pull_ref(repo_id, quant=None):
     """Bygg namnet Ollama vill ha: `hf.co/ägare/repo[:kvantisering]`."""
     ref = HF_PREFIX + (repo_id or "").strip("/")
-    return ref + ":" + quant if quant else ref
+    q = (quant or "").strip()
+    # Platshållaren för "ingen kvantisering i filnamnet" är ingen tagg – låt Ollama
+    # välja GGUF-filen själv (Issue #206).
+    if q and q.upper() not in ("OKÄND", "UNKNOWN"):
+        return ref + ":" + q
+    return ref
 
 
 def is_hf_ref(name):

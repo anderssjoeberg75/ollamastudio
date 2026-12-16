@@ -213,3 +213,20 @@ class TestRanking(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PullRefPlaceholderTests(unittest.TestCase):
+    """Platshållaren OKÄND skickas aldrig som kvantiseringstagg (Issue #206)."""
+
+    def test_unknown_quant_is_dropped(self):
+        import huggingface as hf
+        for q in ("OKÄND", "okänd", "UNKNOWN", "unknown", " "):
+            with self.subTest(q=q):
+                self.assertEqual(hf.pull_ref("a/b", q), "hf.co/a/b")
+        self.assertEqual(hf.pull_ref("a/b", "Q4_K_M"), "hf.co/a/b:Q4_K_M")
+
+    def test_resolve_without_quantized_file_names(self):
+        import huggingface as hf
+        from unittest.mock import patch
+        with patch.object(hf, "list_gguf_files", return_value=[{"name": "model.gguf", "size": 1}]):
+            self.assertEqual(hf.resolve("a/b")[0], "hf.co/a/b")
