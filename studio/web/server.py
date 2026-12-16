@@ -120,6 +120,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if not self._host_ok():
             return self._send_json({"error": "bad host"}, 403)
         path = self.path.split("?", 1)[0]
+        if path.startswith("/vendor/"):
+            return self._send_vendor(path[len("/vendor/"):])     # typsnitt/ikoner, publika
         if path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")

@@ -144,8 +144,11 @@ class BaseHandler(BaseHTTPRequestHandler):
     def _security_headers(self):
         """Säkerhetsheaders mot clickjacking, MIME-sniffing m.m. (Issue #33)."""
         self.send_header("X-Frame-Options", "DENY")
+        # Appens egna stilmallar och typsnitt är lokala (Issue #202). https: behålls för
+        # förhandsvisningar av genererade sidor – srcdoc-iframes ärver denna policy.
         self.send_header("Content-Security-Policy",
-                         "frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+                         "frame-ancestors 'none'; object-src 'none'; base-uri 'none'; "
+                         "style-src 'self' 'unsafe-inline' https:; font-src 'self' data: https:")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
 
@@ -166,6 +169,30 @@ class BaseHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "internal error"}, 500)
                 except Exception:
                     _log.debug("could not send 500", exc_info=True)
+
+    _VENDOR_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "vendor")
+    _VENDOR_TYPES = {".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
+
+    def _send_vendor(self, name):
+        """Lokalt vendorerade stilmallar och typsnitt (Issue #202). Bara platta filnamn
+        med kända ändelser – inga undermappar, inga andra filer."""
+        import re as _re
+        ext = os.path.splitext(name)[1].lower()
+        if not _re.fullmatch(r"[A-Za-z0-9_.-]+", name or "") or name.startswith(".") \
+                or ext not in self._VENDOR_TYPES:
+            return self._send_json({"error": "not found"}, 404)
+        full = os.path.join(self._VENDOR_DIR, name)
+        if not os.path.isfile(full):
+            return self._send_json({"error": "not found"}, 404)
+        with open(full, "rb") as f:
+            body = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", self._VENDOR_TYPES[ext])
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=604800")
+        self._security_headers()
+        self.end_headers()
+        self.wfile.write(body)
 
     def _send_json(self, obj, status=200):
         body = json.dumps(obj).encode("utf-8")
