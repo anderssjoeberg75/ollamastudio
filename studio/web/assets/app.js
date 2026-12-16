@@ -36,6 +36,7 @@ function applyPrefs(){
   // Dölj-filtret i "Upptäck / Installera"
   hideTooBig = (P.hide_too_big === '1' || P.hide_too_big === true);
   renderCatalog();
+  loadLibrary(false);
   // Modeller/GPU sätts av populate-funktionerna som läser uiPrefs
   populateChatModels(); populateBackends(); populateCodeModels();
   if(typeof updateChatWarning==='function') updateChatWarning();
@@ -466,23 +467,56 @@ function hardwareCapacityBytes(){
   const ram = systemRamBytes();
   return maxGpuVramBytes() + Math.floor(ram * 0.85);
 }
-function fitsHardware(it){
-  const cap = hardwareCapacityBytes(), need = estModelBytes(it) * 1.15;
-  if(!(cap > 0 && need > 0)) return true;
-  return need <= cap;
+function hwInfo(){ return {vram: maxGpuVramBytes(), ram: systemRamBytes()}; }
+
+/* MODELFIT:BEGIN – rena funktioner för hårdvarufiltret; testas i node (tests/test_model_fit_js.py) */
+const FIT_OVERHEAD = 1.15;       // KV-cache och körtid utöver själva vikterna
+// 'gpu'  = ryms helt i GPU-minnet (optimalt med GPU)
+// 'cpu'  = ingen GPU, men ryms bekvämt i RAM (optimalt utan GPU)
+// 'slow' = ryms bara om delar körs på CPU / i swapnära RAM – fungerar men långsamt
+// 'no'   = ryms inte alls;  'unknown' = storlek eller hårdvara okänd
+function variantFit(estBytes, hw){
+  const need = (estBytes || 0) * FIT_OVERHEAD;
+  const vram = (hw && hw.vram) || 0, ram = (hw && hw.ram) || 0;
+  if(!need || !(vram || ram)) return 'unknown';
+  if(vram && need <= vram) return 'gpu';
+  if(!vram && need <= ram * 0.75) return 'cpu';
+  if(need <= vram + ram * 0.85) return 'slow';
+  return 'no';
 }
+function isOptimalFit(fit){ return fit === 'gpu' || fit === 'cpu'; }
+function variantsWithFit(m, hw){
+  return (m.variants || []).filter(v=>v.est_bytes).map(v=>Object.assign({fit: variantFit(v.est_bytes, hw)}, v));
+}
+// En modell körs optimalt om minst en storleksvariant gör det. Molnmodeller körs inte lokalt.
+// Okänd storlek döljs inte – det går inte att avgöra.
+function modelRunsOptimally(m, hw, fallbackBytes){
+  if(m.cloud_only) return false;
+  const vs = variantsWithFit(m, hw);
+  if(vs.length) return vs.some(v=>isOptimalFit(v.fit));
+  const fit = variantFit(fallbackBytes, hw);
+  return fit === 'unknown' || isOptimalFit(fit);
+}
+// Den största varianten som körs optimalt – bäst kvalitet utan att bli långsam.
+function bestVariant(m, hw){
+  const ok = variantsWithFit(m, hw).filter(v=>isOptimalFit(v.fit));
+  if(!ok.length) return null;
+  return ok.reduce((a, b)=> b.est_bytes > a.est_bytes ? b : a);
+}
+/* MODELFIT:END */
+
+function fitsHardware(it){
+  if(!hardwareCapacityBytes()) return true;
+  return modelRunsOptimally(it, hwInfo(), estModelBytes(it));
+}
+const FIT_TEXT = {gpu:'≈ runs fully on your GPU', cpu:'≈ fits in RAM (no GPU)',
+                  slow:'≈ runs partially on CPU (slower)', no:'⚠ too large for your hardware'};
+const FIT_COLOR = {gpu:'var(--fg);font-weight:600', cpu:'var(--fg);font-weight:600',
+                   slow:'var(--amber)', no:'var(--danger)'};
 function fitLabel(it){
-  const need = estModelBytes(it) * 1.15;
-  if(!need) return '';
-  const vram = maxGpuVramBytes(), cap = hardwareCapacityBytes();
-  if(!cap) return '';
-  if(vram > 0 && need <= vram)
-    return '  ·  <span style="color:var(--fg);font-weight:600">≈ fits your GPU</span>';
-  if(need <= cap)
-    return vram
-      ? '  ·  <span style="color:var(--amber)">≈ runs partially on CPU (slower)</span>'
-      : '  ·  <span style="color:var(--amber)">≈ runs on CPU (slower)</span>';
-  return '  ·  <span style="color:var(--danger)">⚠ too large for your hardware</span>';
+  const fit = variantFit(estModelBytes(it), hwInfo());
+  if(!FIT_TEXT[fit]) return '';
+  return '  ·  <span style="color:'+FIT_COLOR[fit]+'">'+FIT_TEXT[fit]+'</span>';
 }
 function hardwareSummary(){
   const vram = maxGpuVramBytes(), ram = systemRamBytes();
@@ -492,7 +526,11 @@ function hardwareSummary(){
   return parts.join(' + ');
 }
 function isInstalled(pull){
-  return installed.has(pull) || installed.has(pull.split(':')[0]+':latest');
+  return installed.has(pull) || (!pull.includes(':') && installed.has(pull+':latest'));
+}
+function anyVariantInstalled(it){
+  return isInstalled(it.pull) || (it.variants||[]).some(v=>isInstalled(v.pull))
+    || [...installed].some(n=>n.split(':')[0] === it.pull);
 }
 function sourceChip(source){
   return source === 'hf'
@@ -500,19 +538,44 @@ function sourceChip(source){
     : '<span class="chip">Ollama</span>';
 }
 
+function variantChips(it){
+  const hw = hwInfo(), known = hardwareCapacityBytes() > 0;
+  let vs = (it.variants || []).map(v=>Object.assign({fit: v.est_bytes ? variantFit(v.est_bytes, hw) : 'unknown'}, v));
+  if(hideTooBig && known) vs = vs.filter(v=>v.fit === 'unknown' || isOptimalFit(v.fit));
+  if(!vs.length) return '';
+  return '<div class="variants">' + vs.map(v=>{
+    const size = v.est_bytes ? ' · ~'+humanSize(v.est_bytes) : '';
+    const done = isInstalled(v.pull);
+    const cls = 'vchip fit-' + (known ? v.fit : 'unknown') + (done ? ' done' : '');
+    const title = (known && FIT_TEXT[v.fit]) ? FIT_TEXT[v.fit] : 'Size estimate unavailable';
+    return done
+      ? '<span class="'+cls+'" title="Installed">✓ '+esc(v.tag)+size+'</span>'
+      : '<button class="'+cls+'" title="'+esc(title)+'" onclick="startPull('+jsArg(v.pull)+')">↓ '
+        + esc(v.tag)+size+'</button>';
+  }).join('') + '</div>';
+}
+
 function modelCard(it, index){
-  const done = isInstalled(it.pull);
+  const best = (it.variants && it.variants.length) ? bestVariant(it, hwInfo()) : null;
+  const target = best ? best.pull : it.pull;
+  const done = it.variants ? anyVariantInstalled(it) && isInstalled(target) : isInstalled(it.pull);
   const buttons = [];
   if(it.source === 'hf')
     buttons.push('<button class="btn ghost small" onclick="hfToggleQuants('+index+')">Variants</button>');
   buttons.push(done
     ? '<span class="installed">✓ Installed</span>'
-    : '<button class="btn accent" onclick="startPull('+jsArg(it.pull)+')">↓ Install</button>');
+    : (it.cloud_only
+        ? '<button class="btn ghost" title="Runs on Ollama\'s cloud – requires ollama signin" onclick="startPull('
+          + jsArg(it.pull)+')">☁ Add</button>'
+        : '<button class="btn accent" title="'+esc(best ? 'Largest variant that runs optimally here' : '')
+          + '" onclick="startPull('+jsArg(target)+')">↓ Install'+(best ? ' '+esc(best.tag) : '')+'</button>'));
 
   const bits = [];
   if(it.size) bits.push('Size: '+esc(it.size)+fitLabel(it));
-  else if(estModelBytes(it)) bits.push('Estimated size: ~'+humanSize(estModelBytes(it))+fitLabel(it));
-  if(it.sizes && it.sizes.length) bits.push('Variants: '+esc(it.sizes.join(', ')));
+  else if(!it.variants && estModelBytes(it)) bits.push('Estimated size: ~'+humanSize(estModelBytes(it))+fitLabel(it));
+  if(it.sizes && it.sizes.length && !it.variants) bits.push('Variants: '+esc(it.sizes.join(', ')));
+  if(it.variants && !it.variants.length && !it.cloud_only) bits.push('Size not listed');
+  if(it.pulls) bits.push(compactNumber(it.pulls)+' pulls');
   if(it.downloads) bits.push(it.downloads.toLocaleString('en-US')+' downloads');
   if(it.likes) bits.push('♥ '+it.likes);
 
@@ -521,14 +584,17 @@ function modelCard(it, index){
       + esc(it.name || it.pull) + '</a>'
     : esc(it.name || it.pull);
 
+  const caps = (it.capabilities || []).map(c=>'<span class="chip cap">'+esc(c)+'</span>').join('')
+    + (it.cloud_only ? '<span class="chip cloud">☁ cloud only</span>' : (it.cloud ? '<span class="chip cloud">☁ cloud too</span>' : ''));
   return '<div class="card"><div class="top"><div>'
     + '<h3>'+title+(searchResults ? sourceChip(it.source) : '')
-    + (it.tag ? '<span class="chip">'+esc(it.tag)+'</span>' : '')
-    + '<span class="pull-name">'+esc(it.pull)+'</span></h3>'
+    + (it.tag ? '<span class="chip">'+esc(it.tag)+'</span>' : '') + caps
+    + ((it.name && it.name !== it.pull) ? '<span class="pull-name">'+esc(it.pull)+'</span>' : '') + '</h3>'
     + (it.desc ? '<div class="desc">'+esc(it.desc)+'</div>' : '')
     + (it.gated ? '<div class="hf-gated">⚠ Requires approval on Hugging Face (gated) – '
         + 'Ollama cannot download it without access.</div>' : '')
     + (bits.length ? '<div class="meta">'+bits.join('  ·  ')+'</div>' : '')
+    + variantChips(it)
     + '</div><div style="display:flex;gap:8px;align-items:center">'+buttons.join('')+'</div></div>'
     + (it.source === 'hf' ? '<div class="hf-quants" id="hfq'+index+'" style="display:none"></div>' : '')
     + '</div>';
@@ -537,6 +603,55 @@ function modelCard(it, index){
 let searchResults = null;
 let hfModels = [];
 let hideTooBig = false;
+// Hela Ollama-biblioteket (ollama.com/library) – den inbyggda katalogen tills det laddats.
+let LIBRARY = CATALOG.map(it=>Object.assign({source:'ollama'}, it));
+let libraryInfo = {source: 'builtin', loading: true};
+
+function compactNumber(n){
+  if(n >= 1e9) return (n/1e9).toFixed(1).replace(/\.0$/,'')+'B';
+  if(n >= 1e6) return (n/1e6).toFixed(1).replace(/\.0$/,'')+'M';
+  if(n >= 1e3) return (n/1e3).toFixed(1).replace(/\.0$/,'')+'K';
+  return String(n);
+}
+async function loadLibrary(refresh){
+  libraryInfo = {source: libraryInfo.source, loading: true};
+  renderLibraryHint();
+  try{
+    const r = await api('/api/library' + (refresh ? '?refresh=1' : ''), {headers: headers(false)});
+    const d = await r.json();
+    if(r.ok && Array.isArray(d.models) && d.models.length){
+      LIBRARY = d.models;
+      libraryInfo = {source: d.source, fetched_at: d.fetched_at};
+    }else{
+      libraryInfo = {source: 'builtin', error: d.error || ('HTTP '+r.status)};
+    }
+  }catch(e){
+    libraryInfo = {source: 'builtin', error: e.message};
+  }
+  if(searchResults) mergeLibraryIntoSearch();
+  renderCatalog();
+}
+function renderLibraryHint(){
+  const el = document.getElementById('libraryHint');
+  if(!el) return;
+  if(libraryInfo.loading){ el.textContent = 'Loading the full Ollama library…'; return; }
+  el.innerHTML = libraryInfo.source === 'ollama.com'
+    ? LIBRARY.length + ' models available from ollama.com · <a onclick="loadLibrary(true)">refresh</a>'
+    : 'Could not reach ollama.com' + (libraryInfo.error ? ' ('+esc(libraryInfo.error)+')' : '')
+      + ' – showing the built-in list · <a onclick="loadLibrary(true)">try again</a>';
+}
+function libraryMatches(q){
+  const needle = q.toLowerCase();
+  return LIBRARY.filter(it=>[it.pull, it.name, it.tag, it.desc, (it.capabilities||[]).join(' ')]
+      .join(' ').toLowerCase().includes(needle));
+}
+// Lokala träffar ur hela biblioteket först, sedan serverns träffar som inte redan finns med.
+function mergeLibraryIntoSearch(){
+  if(!searchResults) return;
+  const local = libraryMatches(searchResults.query || '');
+  const known = new Set(local.map(it=>it.pull));
+  searchResults.library = local.concat((searchResults.library || []).filter(it=>!known.has(it.pull)));
+}
 
 function toggleFitFilter(){
   hideTooBig = document.getElementById('fitOnly').checked;
@@ -572,8 +687,8 @@ function renderCatalog(){
   const list = document.getElementById('catalogList');
   updateFitHint();
   const searching = !!searchResults;
-  const lib = searching ? (searchResults.library || [])
-                        : CATALOG.map(it=>Object.assign({source:'ollama'}, it));
+  renderLibraryHint();
+  const lib = searching ? (searchResults.library || []) : LIBRARY;
   const hf = searching ? (searchResults.hf || []) : [];
   const keptLib = hideTooBig ? lib.filter(fitsHardware) : lib;
   const keptHf  = hideTooBig ? hf.filter(fitsHardware)  : hf;
@@ -584,7 +699,7 @@ function renderCatalog(){
            + keptHf.map((it,i)=>modelCard(it, i)).join('');
   if(!keptLib.length && !keptHf.length){
     html = hidden
-      ? '<div class="empty">All results are too large for this machine. '
+      ? '<div class="empty">None of the results run optimally on this computer. '
         + '<a onclick="showTooBig()" style="color:var(--accent-hov);cursor:pointer">Show them anyway</a></div>'
       : (searching
           ? '<div class="empty">No models matched the search. Try a shorter keyword, '
@@ -592,7 +707,7 @@ function renderCatalog(){
           : '<div class="empty">No models to display.</div>');
   }else if(hidden){
     html += '<div class="hidden-note">' + hidden + (hidden === 1 ? ' model hidden' : ' models hidden')
-          + ' that do not fit your hardware · '
+          + ' that do not run optimally on this computer · '
           + '<a onclick="showTooBig()">show anyway</a></div>';
   }
   list.innerHTML = html;
@@ -614,11 +729,8 @@ function onSearchInput(){
 async function runSearch(q){
   const hint = document.getElementById('searchHint');
   const seq = ++searchSeq;
-  // Katalogträffarna finns redan i webbläsaren – visa dem direkt, fyll på sedan.
-  const needle = q.toLowerCase();
-  searchResults = {library: CATALOG.filter(it=>
-      (it.pull+' '+it.name+' '+it.tag+' '+it.desc).toLowerCase().includes(needle))
-      .map(it=>Object.assign({source:'ollama'}, it)), hf: []};
+  // Hela biblioteket finns redan i webbläsaren – visa träffarna direkt, fyll på med Hugging Face sedan.
+  searchResults = {query: q, library: libraryMatches(q), hf: []};
   renderCatalog();
   hint.textContent = 'Searching Ollama library and Hugging Face…';
   try{
@@ -626,8 +738,9 @@ async function runSearch(q){
     const d = await r.json();
     if(seq !== searchSeq) return;
     if(!r.ok || d.error) throw new Error(d.error || ('HTTP '+r.status));
-    searchResults = d;
-    const lib = (d.library||[]).length, hf = (d.hf||[]).length;
+    searchResults = Object.assign(d, {query: q});
+    mergeLibraryIntoSearch();
+    const lib = (searchResults.library||[]).length, hf = (d.hf||[]).length;
     hint.textContent = (lib+hf)
       ? ((lib+hf)+' results · '+lib+' in Ollama library, '+hf+' on Hugging Face')
       : 'No results.';
@@ -2507,6 +2620,7 @@ const CODE_MODE_HINTS = {
     + 'commits without asking. Use only in projects you can restore.'
 };
 function updateModeBar(){
+  if(typeof renderTrustChip === 'function') renderTrustChip();
   const bar = document.getElementById('codeModeBar');
   const sel = document.getElementById('codeMode');
   const hint = document.getElementById('codeModeHint');
@@ -3050,7 +3164,23 @@ async function fsGetFile(path, create){
   return await dir.getFileHandle(parts[parts.length-1], {create});
 }
 async function fsRead(path){ const fh=await fsGetFile(path,false); const f=await fh.getFile(); return await f.text(); }
-async function fsWrite(path, content){ const fh=await fsGetFile(path,true); const w=await fh.createWritable(); await w.write(content); await w.close(); }
+// Samma spärr som serverns _ws_guard_write: aldrig i .git/, och aldrig bare-repo-filer
+// i roten av en mapp utan .git – annars kan modellen plantera hooks/config (Issue #187).
+const LOCAL_BARE_GIT = ['head', 'config', 'packed-refs', 'objects', 'refs'];
+async function localWriteBlocked(path){
+  const parts = String(path || '').split(/[\\/]+/).filter(Boolean)
+    .map(p => p.toLowerCase().replace(/[. ]+$/, ''));
+  if(parts.includes('.git')) return true;
+  if(parts.length && LOCAL_BARE_GIT.includes(parts[0])){
+    try{ await localDir.getDirectoryHandle('.git'); return false; }
+    catch(e){ return true; }
+  }
+  return false;
+}
+async function fsWrite(path, content){
+  if(await localWriteBlocked(path)) throw new Error('writing in .git/ is not allowed: ' + path);
+  const fh=await fsGetFile(path,true); const w=await fh.createWritable(); await w.write(content); await w.close();
+}
 async function fsWalk(dir, prefix, out, depth){
   for await (const [name, handle] of dir.entries()){
     if(LOCAL_SKIP.has(name)) continue;
@@ -3166,6 +3296,7 @@ async function execToolLocal(call){
       const content=call.args.content;
       if(!path) return 'ERROR: path missing';
       if(content==null) return 'ERROR: content missing';
+      if(await localWriteBlocked(path)) return 'ERROR: writing in .git/ is not allowed';
       let cur=''; try{ cur = await fsRead(path); }catch(e){}
       const ok = await askLocal('edit', 'write:'+path, 'Write file '+path, previewDiff(cur, content, path));
       if(!ok) return 'DENIED: user refused writing '+path+'. Do not repeat this action.';
@@ -3181,6 +3312,7 @@ async function execToolLocal(call){
       const newText = call.args.new_text!=null ? call.args.new_text : call.args.new;
       if(!path) return 'ERROR: path missing';
       if(!oldText) return 'ERROR: old_text missing — specify the exact text to replace.';
+      if(await localWriteBlocked(path)) return 'ERROR: writing in .git/ is not allowed';
       let cur; try{ cur = await fsRead(path); }catch(e){ return 'ERROR: no file '+path; }
       const hits = cur.split(oldText).length-1;
       if(hits!==1) return 'ERROR: text occurs '+hits+' times in '+path
@@ -3845,22 +3977,21 @@ async function populateScheduleProjects(){
   if(!sel) return;
   sel.innerHTML = '<option value="">Loading repositories…</option>';
   try{
-    const groups = await Promise.all(["github", "gitlab"].map(async provider => {
-      try {
-        const response = await api(`/api/${provider}/repos`, {headers: headers(false)});
-        const data = await response.json();
-        return {provider, repos: data.repos || []};
-      } catch (_) {
-        return {provider, repos: []};
-      }
-    }));
+    let all = {};
+    try {
+      const response = await api('/api/harness/repos', {headers: headers(false)});
+      all = await response.json();
+    } catch (_) {}
+    const groups = ["github", "gitlab"].map(provider => ({provider, repos: (all[provider] || {}).repos || []}));
+    scheduleRepos = groups.flatMap(g => g.repos.map(r => ({slug: r.slug, private: !!r.private, provider: g.provider})));
+    renderScheduleRepoPicker();
     let html = '<option value="">-- Select repository --</option>';
     for (const group of groups) {
       if (!group.repos.length) continue;
       html += `<optgroup label="${group.provider === 'github' ? 'GitHub' : 'GitLab'}">`;
       for (const repo of group.repos) {
         const slug = repo.slug || repo.name;
-        if (slug) html += `<option value="${escSch(slug)}" data-provider="${group.provider}">${escSch(slug)}</option>`;
+        if (slug) html += `<option value="${escSch(slug)}" data-provider="${group.provider}">${repo.private ? '🔒 ' : ''}${escSch(slug)}</option>`;
       }
       html += '</optgroup>';
     }
@@ -3951,6 +4082,14 @@ async function loadScheduleJobs(){
         : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
       const resBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_resolve', ${!resOn})" title="${resOn ? 'Auto-fix findings active — click to disable' : 'Auto-fix findings inactive — click to enable'}" style="${resStyle}"><span>🛠️</span><span>Auto-Fix</span></button>`;
 
+      const harOn = !!job.run_harness;
+      const harStyle = harOn
+        ? 'background:rgba(59,130,246,0.12);border:1px solid var(--accent);color:var(--accent);font-weight:600'
+        : 'background:transparent;border:1px dashed var(--border);color:var(--faint);font-weight:500;text-decoration:line-through;opacity:0.45';
+      const harBadge = `<button type="button" class="sch-badge-btn" onclick="toggleScheduleFeature(${jsArg(job.id)}, 'run_harness', ${!harOn})" title="${harOn ? 'Vulnerability scan (' + escSch(job.harness_profile || 'standard') + ') active — click to disable' : 'Vulnerability scan inactive — click to enable'}" style="${harStyle}"><span>🔍</span><span>Vuln scan</span></button>`;
+      const scopeIcon = job.scope === 'all' ? '🌐' : (job.scope === 'selected' ? '📚' : '🐙');
+      const scopeTitle = job.scope === 'selected' ? escSch((job.targets || []).join(', ')) : escSch(job.project);
+
       // Säkerhetsläge / Testläge väljare
       let modeBorder = 'var(--accent)';
       let modeColor = 'var(--accent-hov)';
@@ -3992,8 +4131,8 @@ async function loadScheduleJobs(){
         <div style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:6px;overflow:hidden">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;max-width:100%">
-              <span style="font-weight:600;font-size:14px;color:var(--text);white-space:nowrap">🐙 ${escSch(job.project)}</span>
-              ${secBadge} ${penBadge} ${pnyBadge} ${resBadge} ${secModeBadge} ${prodBadge}
+              <span style="font-weight:600;font-size:14px;color:var(--text);white-space:nowrap" title="${scopeTitle}">${scopeIcon} ${escSch(job.project)}</span>
+              ${secBadge} ${penBadge} ${pnyBadge} ${resBadge} ${harBadge} ${secModeBadge} ${prodBadge}
             </div>
             <div style="display:flex;align-items:center;gap:6px;flex-shrink:0">
               <button class="btn accent small" onclick="runScheduleJobNow(${jsArg(job.id)})" ${job.running ? 'disabled' : ''} title="Run audit now">
@@ -4110,13 +4249,74 @@ async function saveEditedNextRun(jobId){
   }
 }
 
+let scheduleRepos = [];                 // [{slug, private, provider}] från /api/harness/repos
+const scheduleSelected = new Set();    // "provider:slug" för omfånget "valda repon"
+
+function onScheduleScopeChange(){
+  const scope = (document.getElementById('schScope') || {}).value || 'single';
+  const show = (id, on) => { const el = document.getElementById(id); if(el) el.style.display = on ? '' : 'none'; };
+  show('schProjectSelect', scope === 'single');
+  show('schAllProvider', scope === 'all');
+  show('schRepoPicker', scope === 'selected');
+  // Produktionsservern hör till ett enskilt projekt; för flera repon används varje repos egen inställning.
+  show('schProdRow', scope === 'single');
+  if(scope === 'selected') renderScheduleRepoPicker();
+}
+function scheduleRepoKey(r){ return r.provider + ':' + r.slug; }
+function shownScheduleRepos(){
+  const f = ((document.getElementById('schRepoFilter') || {}).value || '').trim().toLowerCase();
+  return scheduleRepos.filter(r => !f || r.slug.toLowerCase().includes(f));
+}
+function renderScheduleRepoPicker(){
+  const list = document.getElementById('schRepoList');
+  if(!list) return;
+  const shown = shownScheduleRepos();
+  list.innerHTML = shown.length ? shown.map(r => {
+    const key = scheduleRepoKey(r);
+    return '<label style="display:flex;gap:6px;align-items:center;cursor:pointer">'
+      + '<input type="checkbox" ' + (scheduleSelected.has(key) ? 'checked ' : '')
+      + 'onchange="toggleScheduleRepo(' + jsArg(key) + ', this.checked)">'
+      + (r.private ? '🔒 ' : '') + escSch(r.slug)
+      + ' <span style="color:var(--faint);font-size:11px">' + (r.provider === 'gitlab' ? 'GitLab' : 'GitHub') + '</span></label>';
+  }).join('') : '<div style="color:var(--faint)">No repositories found – check the GitHub/GitLab token in ⚙ Settings.</div>';
+  const cnt = document.getElementById('schRepoCount');
+  if(cnt) cnt.textContent = scheduleSelected.size + ' selected';
+}
+function toggleScheduleRepo(key, on){
+  if(on) scheduleSelected.add(key); else scheduleSelected.delete(key);
+  const cnt = document.getElementById('schRepoCount');
+  if(cnt) cnt.textContent = scheduleSelected.size + ' selected';
+}
+function setScheduleRepoSelection(on){
+  for(const r of shownScheduleRepos()){ if(on) scheduleSelected.add(scheduleRepoKey(r)); else scheduleSelected.delete(scheduleRepoKey(r)); }
+  renderScheduleRepoPicker();
+}
+
 async function addScheduleJob(){
   const sel = document.getElementById('schProjectSelect');
-  const project = (sel ? sel.value : '').trim();
-  if(!project){
+  const scope = (document.getElementById('schScope') || {}).value || 'single';
+  const project = scope === 'single' ? (sel ? sel.value : '').trim() : '';
+  let provider = scope === 'single' ? (sel && sel.selectedOptions[0] ? sel.selectedOptions[0].dataset.provider || '' : '')
+               : scope === 'all' ? ((document.getElementById('schAllProvider') || {}).value || '') : '';
+  let targets = [];
+  if(scope === 'single' && !project){
     toast('Select a repository first', true);
     return;
   }
+  if(scope === 'selected'){
+    const picked = [...scheduleSelected].map(k => ({provider: k.split(':')[0], slug: k.slice(k.indexOf(':') + 1)}));
+    if(!picked.length){ toast('Select at least one repository', true); return; }
+    const providers = new Set(picked.map(p => p.provider));
+    if(providers.size > 1){
+      toast('Selected repositories must all be GitHub or all GitLab – create one schedule per provider', true);
+      return;
+    }
+    provider = picked[0].provider;
+    targets = picked.map(p => p.slug);
+  }
+  const runHarness = !!(document.getElementById('schRunHarness') || {}).checked;
+  const harnessProfile = (document.getElementById('schHarnessProfile') || {}).value || 'standard';
+  const harnessIssues = !!(document.getElementById('schHarnessIssues') || {}).checked;
   const interval = parseInt(document.getElementById('schInterval').value, 10) || 24;
   const runTime = (document.getElementById('schTime') ? document.getElementById('schTime').value : '').trim();
   const runSecurity = document.getElementById('schRunSecurity') ? document.getElementById('schRunSecurity').checked : true;
@@ -4126,8 +4326,8 @@ async function addScheduleJob(){
   const prodToken = (document.getElementById('schProdToken') ? document.getElementById('schProdToken').value : '').trim();
   const secMode = (document.getElementById('schSecMode') ? document.getElementById('schSecMode').value : 'safe').trim() || 'safe';
 
-  if(!runSecurity && !runPonytail && !runResolve){
-    toast('Select at least one action (security, ponytail, or auto-fix)', true);
+  if(!runSecurity && !runPonytail && !runResolve && !runHarness){
+    toast('Select at least one action (security, ponytail, vulnerability scan or auto-fix)', true);
     return;
   }
 
@@ -4137,7 +4337,12 @@ async function addScheduleJob(){
       headers: headers(true),
       body: JSON.stringify({
         project: project,
-        provider: sel.selectedOptions[0]?.dataset.provider || "",
+        provider: provider,
+        scope: scope,
+        targets: targets,
+        run_harness: runHarness,
+        harness_profile: harnessProfile,
+        harness_issues: harnessIssues,
         interval_hours: interval,
         run_time: runTime,
         run_security: runSecurity,
@@ -4151,8 +4356,8 @@ async function addScheduleJob(){
     });
     const d = await r.json();
     if(!d.ok) throw new Error(d.error || 'could not save schedule');
-    toast('Schedule saved for ' + project);
-    if(prodServer || secMode){
+    toast('Schedule saved for ' + ((d.job && d.job.project) || project));
+    if(scope === 'single' && (prodServer || secMode)){
       currentProjectTargets[project] = {project, prod_server: prodServer, has_token: !!prodToken, sec_mode: secMode};
       renderProjectTargets(currentProjectTargets);
     }
@@ -4198,10 +4403,9 @@ async function toggleScheduleFeature(id, featureKey, newVal){
   const jobs = window._lastScheduleJobs || [];
   const job = jobs.find(j => j.id === id);
   if(job && !newVal){
-    const willSec = featureKey === 'run_security' ? false : !!job.run_security;
-    const willPny = featureKey === 'run_ponytail' ? false : !!job.run_ponytail;
-    if(!willSec && !willPny){
-      toast('At least one audit type (security or ponytail) must be active', true);
+    const will = k => featureKey === k ? false : !!job[k];
+    if(!will('run_security') && !will('run_ponytail') && !will('run_harness') && !will('run_resolve')){
+      toast('At least one action (security, ponytail, vulnerability scan or auto-fix) must be active', true);
       return;
     }
   }
@@ -4219,7 +4423,9 @@ async function toggleScheduleFeature(id, featureKey, newVal){
     if(!d.ok) throw new Error(d.error || 'could not update');
     const labelMap = {
       run_security: 'Security audit',
-      run_ponytail: 'Ponytail audit'
+      run_ponytail: 'Ponytail audit',
+      run_harness: 'Vulnerability scan',
+      run_resolve: 'Auto-fix'
     };
     const name = labelMap[featureKey] || featureKey;
     toast(name + (newVal ? ' enabled' : ' disabled'));
@@ -4656,7 +4862,12 @@ let _lastFixTokens = {};
 async function pollIssueFix(fixId, repo, issueNumber, btn) {
   try {
     const r = await api(`/api/issue/fix/status/${fixId}`);
-    if (!r.ok) return;
+    if (!r.ok) {
+      // Snurra inte för evigt när statusen inte går att läsa (Issue #198).
+      toast(`Could not read the fix status for #${issueNumber} (HTTP ${r.status})`, 'danger');
+      if (btn) { btn.disabled = false; btn.innerHTML = `<i class="ph ph-wrench"></i> Retry Fix`; }
+      return;
+    }
     const d = await r.json();
     const job = d.job;
     if (!job) return;
@@ -4675,18 +4886,26 @@ async function pollIssueFix(fixId, repo, issueNumber, btn) {
 
     if (job.status === 'running') {
       setTimeout(() => pollIssueFix(fixId, repo, issueNumber, btn), 2000);
-    } else if (job.status === 'completed') {
-      toast(`Issue #${issueNumber} fixed & verified! GitHub issue closed.`, 'success');
-      const card = document.getElementById(`issueCard-${issueNumber}`);
-      if (card) {
-        card.style.transition = 'all 0.5s ease';
-        card.style.opacity = '0.4';
-        card.style.background = 'rgba(34,197,94,0.15)';
-      }
-      if (btn) {
-        btn.disabled = true;
-        btn.className = 'btn small ghost';
-        btn.innerHTML = `✓ Fixed & Tested`;
+    } else if (job.status === 'needs_review' || job.status === 'completed') {
+      // Fixern stänger aldrig issuet: needs_review är dess lyckade slutläge (Issue #198).
+      if (job.test_passed) {
+        toast(`Patch for #${issueNumber} is ready for review (tests passed)`, 'success');
+        const card = document.getElementById(`issueCard-${issueNumber}`);
+        if (card) {
+          card.style.transition = 'all 0.5s ease';
+          card.style.background = 'rgba(34,197,94,0.12)';
+        }
+        if (btn) {
+          btn.disabled = true;
+          btn.className = 'btn small ghost';
+          btn.innerHTML = `✓ Ready for review`;
+        }
+      } else {
+        toast(`Patch for #${issueNumber} needs review – tests failed or no patch was applied`, 'warning');
+        if (btn) {
+          btn.disabled = false;
+          btn.innerHTML = `<i class="ph ph-wrench"></i> Retry Fix`;
+        }
       }
       setTimeout(() => loadGhIssues('open', repo), 3500);
     } else {
@@ -4871,7 +5090,6 @@ function setPreviewDevice(device) {
 }
 
 let currentAgentMode = 'auto';
-let trustWritesActive = false;
 
 function setAgentMode(mode) {
   currentAgentMode = mode;
@@ -4889,20 +5107,33 @@ function setAgentMode(mode) {
   toast('Mode set to ' + mode.toUpperCase());
 }
 
-function toggleTrustWrites() {
-  trustWritesActive = !trustWritesActive;
-  const btn = event && event.currentTarget;
-  if (btn) {
-    if (trustWritesActive) {
-      btn.classList.add('active');
-      btn.innerHTML = '<i class="ph ph-lock-open" style="color:var(--fg)"></i> <span>Trust writes (ON)</span>';
-      toast('Trust writes enabled: file edits will apply automatically');
-    } else {
-      btn.classList.remove('active');
-      btn.innerHTML = '<i class="ph ph-lock"></i> <span>Trust writes</span>';
-      toast('Trust writes disabled');
-    }
+// "Trust writes" styr det riktiga behörighetsläget: auto_edit (filändringar utan fråga)
+// eller ask. Chipet speglar cfg.code_mode (Issue #198).
+async function toggleTrustWrites() {
+  const next = (cfg.code_mode === 'auto_edit' || cfg.code_mode === 'full') ? 'ask' : 'auto_edit';
+  try {
+    const r = await api('/api/agent/mode', {method: 'POST', headers: headers(true),
+      body: JSON.stringify({mode: next})});
+    const d = await r.json();
+    if (!d.ok) throw new Error(d.error || 'could not save');
+    cfg.code_mode = next;
+    const sel = document.getElementById('codeMode');
+    if (sel) sel.value = next;
+    if (typeof updateModeBar === 'function') updateModeBar();
+    renderTrustChip();
+    toast(next === 'ask' ? 'Trust writes off – every file edit asks first'
+                         : 'Trust writes on – file edits apply without asking (commands still ask)');
+  } catch (e) {
+    toast('Could not change mode: ' + e.message, true);
   }
+}
+function renderTrustChip() {
+  const btn = document.getElementById('trustWritesChip');
+  if (!btn) return;
+  const on = cfg.code_mode === 'auto_edit' || cfg.code_mode === 'full';
+  btn.classList.toggle('active', on);
+  btn.innerHTML = on ? '<i class="ph ph-lock-open" style="color:var(--fg)"></i> <span>Trust writes (ON)</span>'
+                     : '<i class="ph ph-lock"></i> <span>Trust writes</span>';
 }
 
 function popoutPreview() {
@@ -5628,48 +5859,33 @@ async function populateHarnessProjects() {
   if (!sel) return;
   const currentVal = sel.value;
   sel.innerHTML = '<option value="current">Active Workspace (Current Directory)</option>';
-
+  // /api/harness/repos listar publika OCH privata repon från båda leverantörerna,
+  // oberoende av om Codex är på. Värdet är alltid sökvägen (slug), aldrig visningsnamnet.
+  let data = {};
   try {
-    const r = await api('/api/github/repos', {headers: headers(false)});
-    if (r.ok) {
-      const data = await r.json();
-      const repos = data.repos || [];
-      if (repos.length > 0) {
-        const grp = document.createElement('optgroup');
-        grp.label = 'GitHub Repositories';
-        repos.forEach(repo => {
-          const opt = document.createElement('option');
-          const slug = repo.slug || repo.full_name || repo.name;
-          opt.value = slug;
-          opt.textContent = slug;
-          grp.appendChild(opt);
-        });
-        sel.appendChild(grp);
-      }
-    }
+    const r = await api('/api/harness/repos', {headers: headers(false)});
+    if (r.ok) data = await r.json();
   } catch(e) {}
-
-  // Also check GitLab if available
-  try {
-    const r2 = await api('/api/gitlab/repos', {headers: headers(false)});
-    if (r2.ok) {
-      const data2 = await r2.json();
-      const repos2 = data2.repos || [];
-      if (repos2.length > 0) {
-        const grp2 = document.createElement('optgroup');
-        grp2.label = 'GitLab Repositories';
-        repos2.forEach(repo => {
-          const opt = document.createElement('option');
-          const slug = repo.path_with_namespace || repo.full_name || repo.name;
-          opt.value = slug;
-          opt.textContent = slug;
-          grp2.appendChild(opt);
-        });
-        sel.appendChild(grp2);
-      }
-    }
-  } catch(e) {}
-
+  const notes = [];
+  for (const [provider, label] of [['github', 'GitHub'], ['gitlab', 'GitLab']]) {
+    const block = data[provider] || {};
+    const repos = block.repos || [];
+    if (block.error && !/token/i.test(block.error)) notes.push(label + ': ' + block.error);
+    if (!repos.length) continue;
+    const grp = document.createElement('optgroup');
+    const priv = repos.filter(x => x.private).length;
+    grp.label = label + ' (' + repos.length + (priv ? ', ' + priv + ' private' : '') + ')';
+    repos.forEach(repo => {
+      const opt = document.createElement('option');
+      opt.value = repo.slug;
+      opt.dataset.provider = provider;
+      opt.textContent = (repo.private ? '🔒 ' : '') + repo.slug;
+      grp.appendChild(opt);
+    });
+    sel.appendChild(grp);
+  }
+  const hint = document.getElementById('harnessRepoHint');
+  if (hint) hint.textContent = notes.join(' · ');
   if (currentVal) sel.value = currentVal;
 }
 
@@ -5831,6 +6047,7 @@ async function startHarnessRun() {
       headers: headers(true),
       body: JSON.stringify({
         project: project === 'current' ? (cfg.code_ws_path || 'workspace') : project,
+        provider: (projSel && projSel.selectedOptions[0] && projSel.selectedOptions[0].dataset.provider) || 'github',
         profile: profile,
         create_issues: createIssues,
         send_email: sendEmail,

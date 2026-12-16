@@ -16,7 +16,7 @@ MIT, © Riyan Pratama — se skills.py):
   LLM Top 10, CIS Docker/K8s, SLSA …) injicerade i VDH-prompten inom en profilbaserad budget.
 - VVS använder scanner-tuning-skillens falsklarmsklassning.
 - Bekräftade/avvisade fynd exporteras även i SecuritySkills normaliserade finding-format
-  (.vulnerability-harness/securityskills/<skill>.json).
+  (<appens datakatalog>/harness-artifacts/<projekt>/securityskills/<skill>.json).
 
 Modellstrategi:
 - VDH (Hunting): Snabb kodgranskare eller lokal modell (t.ex. Gemma4 12B eller OmniRoute auto/best-coding)
@@ -41,7 +41,6 @@ from ..logging_util import get_logger
 
 log = get_logger("ollamastudio.harness")
 
-OMNIROUTE_URL = os.environ.get("OMNIROUTE_URL", "").strip()
 _active_runners = {}
 _runner_lock = threading.Lock()
 
@@ -50,10 +49,12 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
     """Anropar LLM via OmniRoute (i första hand) eller lokal llama-server.
     Returnerar (content, total_tokens).
     """
-    # 1. Prova OmniRoute (endast om konfigurerad)
-    if OMNIROUTE_URL:
+    # 1. Prova OmniRoute om den är påslagen i inställningarna (Issue #197)
+    from .. import omniroute_bridge
+    req_url = ""
+    if omniroute_bridge.omniroute_enabled():
         try:
-            req_url = OMNIROUTE_URL.rstrip("/") + "/chat/completions"
+            req_url = omniroute_bridge.api_base().rstrip("/") + "/chat/completions"
             target_model = model or "auto/best-coding"
             payload = {
                 "model": target_model,
@@ -65,7 +66,8 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 "max_tokens": 4096
             }
             body = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})
+            headers = dict(omniroute_bridge._headers(), **{"Content-Type": "application/json"})
+            req = urllib.request.Request(req_url, data=body, headers=headers)
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
                 tokens = data.get("usage", {}).get("total_tokens", 0)
@@ -78,8 +80,8 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
             log.warning("OmniRoute anrop misslyckades (%s), provar lokal backend: %s", req_url, e)
 
     # 2. Fallback: Lokal llama-server / Ollama
-    base = backends.select_optimal_backend()
     try:
+        base = backends.select_optimal_backend()
         from ..llama_bridge import detect_backend_type
         if detect_backend_type(base) == "llama_server":
             req_url = base.rstrip("/") + "/v1/chat/completions"
@@ -117,7 +119,8 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 return data.get("response", "").strip(), eval_count
     except Exception as e:
         log.error("Lokal fallback misslyckades: %s", e)
-        return "", 0
+    # Varje väg slutar med (text, tokens) – anroparna packar upp tuppeln (Issue #197).
+    return "", 0
 
 
 def init_harness_db():
@@ -195,13 +198,22 @@ def _open_in_tree(root_dir, rel):
     return open_regular_text(os.path.realpath(root_dir), os.path.join(root_dir, rel))
 
 
+HARNESS_PROVIDERS = ("github", "gitlab")
+# Projektnamn som betyder "granska arbetsytan", inte ett repo.
+_WORKSPACE_PROJECTS = ("", "current", "local", "local-workspace", "workspace")
+
+
 class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=False, email_to="",
                  apply_all_skills=None, pentest_authorized=False, pentest_authorized_by="",
                  pentest_targets=None, pentest_mode=None, pentest_only=False,
-                 pentest_allow_any=False):
+                 pentest_allow_any=False, provider="github"):
         super().__init__(daemon=True)
+        provider = (provider or "github").strip().lower()
+        if provider not in HARNESS_PROVIDERS:
+            raise ValueError("Unknown repository provider: %s" % provider)
+        self.provider = provider
         self.run_id = run_id
         self.project = project
         self.profile = profile
@@ -312,20 +324,28 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 return
 
             target_path = self.target_dir
-            # If a specific repo is selected (e.g. "owner/repo" or a GitHub URL): clone/fetch automatically
-            is_github_repo = ("/" in self.project and not os.path.isabs(self.project)) or "github.com" in self.project.lower()
-            if is_github_repo:
+            # Ett valt repo ("ägare/repo", "grupp/under/projekt" eller en URL) klonas – privata
+            # repon via den sparade tokenen för GitHub eller GitLab.
+            proj = (self.project or "").strip()
+            is_repo = ("/" in proj and not os.path.isabs(proj)) or "github.com" in proj.lower() \
+                or "gitlab" in proj.lower()
+            if is_repo:
                 self.stage = "cloning"
                 self.progress = 5
-                self._log(f"Cloning / syncing repo '{self.project}' from GitHub...")
-                from ..codex.github import github_fetch_repo
-                ok_fetch, msg_fetch, fetched_dir = github_fetch_repo(self.project)
+                self._log(f"Cloning / syncing repo '{proj}' from {self.provider.capitalize()}...")
+                ok_fetch, msg_fetch, fetched_dir = self._fetch_project()
                 if not ok_fetch or not fetched_dir:
                     self.status = "error"
                     self._log(f"ERROR: Could not clone or fetch repo: {msg_fetch}")
                     return
                 target_path = fetched_dir
                 self._log(f"Repository cloned/synced to server disk: {target_path}")
+            elif (not target_path and not os.path.isabs(proj) and proj.lower() not in _WORKSPACE_PROJECTS
+                  and not (self.pentest_authorized and self.pentest_targets)):
+                # Ett uttryckligt valt projekt utan sökväg får aldrig tyst bli arbetsytan (Issue #198).
+                self.status = "error"
+                self._log(f"ERROR: '{proj}' is not a repository path (expected owner/repo).")
+                return
 
             if not target_path:
                 from ..config import code_workspace_root
@@ -973,9 +993,9 @@ class VulnerabilityHarnessRunner(threading.Thread):
         return None
 
     def _save_artifacts(self, root_dir):
-        harness_dir = os.path.join(root_dir, ".vulnerability-harness")
+        from .artifacts import artifact_dir
         try:
-            os.makedirs(harness_dir, exist_ok=True)
+            harness_dir = artifact_dir(root_dir)     # aldrig i det granskade repot (Issue #185)
             findings_path = os.path.join(harness_dir, "findings.json")
             with open(findings_path, "w", encoding="utf-8") as fh:
                 json.dump({
@@ -1129,7 +1149,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
         msg.attach(MIMEText(body_text, "plain", "utf-8"))
 
         # Bifoga REPORT.md och findings.json om de finns
-        harness_dir = os.path.join(root_dir, ".vulnerability-harness")
+        from .artifacts import artifact_dir
+        harness_dir = artifact_dir(root_dir, create=False)
         rep_path = os.path.join(harness_dir, "REPORT.md")
         find_path = os.path.join(harness_dir, "findings.json")
 
@@ -1212,7 +1233,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
             try:
                 server = smtplib.SMTP(smtp_host, smtp_port, timeout=15)
                 if smtp_tls:
-                    server.starttls()
+                    import ssl
+                    server.starttls(context=ssl.create_default_context())   # verifiera certifikatet (Issue #190)
                 if smtp_user and smtp_pass:
                     server.login(smtp_user, smtp_pass)
                 server.send_message(msg)
@@ -1251,13 +1273,35 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if not sent:
             self._log(f"Note: Email dispatch to {recipient} queued locally (configure SMTP under Settings to route externally).")
 
-    def _create_github_issues(self):
-        token_gh = setting_str("github_token")
-        if not token_gh:
-            self._log("No GitHub token configured, skipping automatic issue creation.")
-            return
+    def _fetch_project(self):
+        """Klona/uppdatera det valda repot från rätt leverantör. Returnerar (ok, meddelande, sökväg)."""
+        if self.provider == "gitlab":
+            from ..codex.gitlab import gitlab_fetch_repo
+            ok, msg, path = gitlab_fetch_repo(self.project)
+        else:
+            from ..codex.github import github_fetch_repo
+            ok, msg, path = github_fetch_repo(self.project)
+        if not ok and re.search(r"not found|403|401|authenticat|permission|could not read", msg or "", re.I):
+            msg = (msg or "") + (" – om repot är privat: kontrollera att den sparade %s-tokenen har "
+                                 "åtkomst till det (GitHub: scope 'repo' eller fine-grained med "
+                                 "Contents: read; GitLab: read_repository)." % self.provider.capitalize())
+        return ok, msg, path
 
-        from ..codex.github import github_create_issue, github_list_issues
+    def _create_github_issues(self):
+        if self.provider == "gitlab":
+            if not setting_str("gitlab_token"):
+                self._log("No GitLab token configured, skipping automatic issue creation.")
+                return
+            from ..codex.gitlab import gitlab_create_issue as github_create_issue
+            from ..codex.gitlab import gitlab_list_issues
+
+            def github_list_issues(project_slug=None, state="open"):
+                return gitlab_list_issues(project_slug=project_slug, state="opened")
+        else:
+            if not setting_str("github_token"):
+                self._log("No GitHub token configured, skipping automatic issue creation.")
+                return
+            from ..codex.github import github_create_issue, github_list_issues
         # Dubblettkontroll mot öppna issues och inom körningen (Issue #130).
         try:
             seen = {str(i.get("title") or "").strip().lower()
@@ -1308,7 +1352,7 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
                                 use_skills=True, extra_skills=None, send_email=False, email_to="",
                                 pentest_authorized=False, pentest_authorized_by="",
                                 pentest_targets=None, pentest_mode=None, pentest_only=False,
-                                pentest_allow_any=False):
+                                pentest_allow_any=False, provider="github", return_runner=False):
     init_harness_db()
     run_id = "vh-" + uuid.uuid4().hex[:8]
     from .skills import load_catalog
@@ -1336,7 +1380,8 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
         pentest_targets=pentest_targets,
         pentest_mode=pentest_mode,
         pentest_only=pentest_only,
-        pentest_allow_any=pentest_allow_any
+        pentest_allow_any=pentest_allow_any,
+        provider=provider
     )
     with _runner_lock:
         _active_runners[run_id] = runner
@@ -1355,7 +1400,8 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
             conn.close()
 
     runner.start()
-    return run_id
+    # Schemaläggaren väntar på körningen; den tas bort ur _active_runners när den är klar.
+    return (run_id, runner) if return_runner else run_id
 
 
 def get_harness_status(run_id):

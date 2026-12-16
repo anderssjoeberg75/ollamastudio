@@ -896,8 +896,11 @@ class TestCodeAssistant(_DBTest):
         self.assertIn("bar", w.agent_tool_exec("find_symbol", {"name": "bar"})[0])
 
     def test_run_allowlist(self):
+        # Godtycklig kod som argument kräver ett uttryckligt "*" i posten (Issue #189).
         w.settings_set({"code_run_enabled": True,
                         "code_run_allowlist": "python -c\npytest"})
+        self.assertFalse(w.code_run_allowed('python -c "print(1)"'))
+        w.settings_set({"code_run_allowlist": "python -c *\npytest"})
         self.assertTrue(w.code_run_enabled())
         self.assertTrue(w.code_run_allowed('python -c "print(1)"'))
         self.assertFalse(w.code_run_allowed("rm -rf /"))       # inte tillåtet

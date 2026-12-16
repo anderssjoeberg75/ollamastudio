@@ -309,8 +309,25 @@ def settings_set(values):
         "gitlab_url": "gitlab_token",
         "mem0_base_url": "mem0_api_key",
         "sec_target_url": "sec_target_token",
+        "omniroute_url": "omniroute_api_key",       # Issue #190
     }
     forced_clear = set()
+    # SMTP har ingen URL – lösenordet hör till (värd, port, TLS). Byts något, eller
+    # nedgraderas TLS, följer lösenordet inte med utan ett nytt (Issue #190).
+    smtp_keys = ("smtp_host", "smtp_port", "smtp_tls")
+    if any(k in updates for k in smtp_keys):
+        def _smtp_origin(src):
+            try:
+                port = int(str(src("smtp_port") or "25").strip())
+            except ValueError:
+                port = -1
+            return ((str(src("smtp_host") or "")).strip().lower(), port, _truthy(src("smtp_tls")))
+        old = _smtp_origin(setting_str)
+        new = _smtp_origin(lambda k: updates[k] if k in updates else setting_str(k))
+        supplied = updates.get("smtp_pass")
+        if old != new and not (isinstance(supplied, str) and supplied.strip()):
+            to_set["smtp_pass"] = ""
+            forced_clear.add("smtp_pass")
     for url_key, secret_key in secret_bound_urls.items():
         if url_key in updates:
             old_origin = _credential_origin(setting_str(url_key))

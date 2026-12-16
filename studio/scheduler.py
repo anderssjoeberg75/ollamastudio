@@ -171,8 +171,20 @@ def compute_next_run(interval_hours, run_time="", from_time=None, anchor=None):
     if anchor is not None and anchor > 0:
         if anchor > base_ts:
             return anchor
-        step = interval * 3600
-        return anchor + (int((base_ts - anchor) // step) + 1) * step
+        # Stega i lokal väggklocktid så att 02:00 förblir 02:00 över sommar-/vintertid
+        # (Issue #204). Hoppa först nästan hela vägen för att slippa en lång loop.
+        step = datetime.timedelta(hours=interval)
+        skip = max(0, int((base_ts - anchor) // (interval * 3600)) - 1)
+        cand = datetime.datetime.fromtimestamp(anchor) + skip * step
+        while cand.timestamp() <= base_ts:
+            cand += step
+        if run_time and interval % 24 == 0:
+            try:
+                h, m = (run_time.split(":") + ["0"])[:2]
+                cand = cand.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
+            except ValueError:
+                pass
+        return cand.timestamp()
     if run_time:
         try:
             parts = run_time.split(":")
@@ -241,10 +253,84 @@ def scheduler_db_init():
                 conn.execute("ALTER TABLE schedules ADD COLUMN run_resolve INTEGER DEFAULT 0")
             if "provider" not in existing_cols:
                 conn.execute("ALTER TABLE schedules ADD COLUMN provider TEXT DEFAULT ''")
+            # Flera repon per schema och schemalagd sårbarhetsskanning.
+            for col, decl in (("scope", "TEXT DEFAULT 'single'"), ("targets", "TEXT DEFAULT ''"),
+                              ("run_harness", "INTEGER DEFAULT 0"),
+                              ("harness_profile", "TEXT DEFAULT 'standard'"),
+                              ("harness_issues", "INTEGER DEFAULT 0")):
+                if col not in existing_cols:
+                    conn.execute("ALTER TABLE schedules ADD COLUMN %s %s" % (col, decl))
             conn.commit()
         finally:
             conn.close()
     config.secure_db_permissions(config.DB_PATH)
+
+
+SCHEDULE_SCOPES = ("single", "selected", "all")
+HARNESS_PROFILES = ("quick", "standard", "deep")
+_SLUG_OK = __import__("re").compile(r"^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+$")
+
+
+def _multi_fields(row):
+    try:
+        targets = json.loads(row[18] or "[]")
+    except (ValueError, TypeError):
+        targets = []
+    return {
+        "scope": (row[17] or "single") if (row[17] or "single") in SCHEDULE_SCOPES else "single",
+        "targets": [t for t in targets if isinstance(t, str)],
+        "run_harness": bool(row[19]),
+        "harness_profile": row[20] if row[20] in HARNESS_PROFILES else "standard",
+        "harness_issues": bool(row[21]),
+    }
+
+
+def _clean_targets(raw):
+    out = []
+    for t in raw if isinstance(raw, list) else []:
+        t = t.strip().strip("/") if isinstance(t, str) else ""
+        if t and _SLUG_OK.match(t) and t not in out:
+            out.append(t)
+    return out
+
+
+def schedule_targets(job):
+    """De repon ett schema ska granska, som [(slug, leverantör)].
+
+    "all" läses om vid varje körning – nya repon (även privata) kommer med automatiskt."""
+    scope = job.get("scope") or "single"
+    provider = (job.get("provider") or "").strip().lower()
+    if scope == "selected":
+        return [(t, _provider_for(t, provider)) for t in job.get("targets") or []]
+    if scope == "all":
+        out = []
+        if provider in ("", "github") and config.setting_str("github_token"):
+            from .codex.github import github_list_repos
+            items, err = github_list_repos(limit=1000, force=True)
+            if err:
+                log.warning("schedule %s: could not list GitHub repos: %s", job.get("id"), err)
+            out += [(r["slug"], "github") for r in items or [] if r.get("slug")]
+        if provider in ("", "gitlab") and config.setting_str("gitlab_token"):
+            from .codex.gitlab import gitlab_list_repos
+            items, err = gitlab_list_repos(limit=1000, force=True)
+            if err:
+                log.warning("schedule %s: could not list GitLab repos: %s", job.get("id"), err)
+            out += [(r["slug"], "gitlab") for r in items or [] if r.get("slug")]
+        return out
+    return [(job["project"], _provider_for(job["project"], provider))] if job.get("project") else []
+
+
+def _run_harness_scan(slug, provider, profile, create_issues, status_cb=None):
+    """Kör Vulnerability Harness mot ett repo och vänta tills den är klar.
+    Returnerar (ok, antal bekräftade fynd)."""
+    from .harness.engine import start_vulnerability_harness
+    run_id, runner = start_vulnerability_harness(
+        project=slug, provider=provider, profile=profile, create_issues=create_issues,
+        send_email=False, return_runner=True)
+    if status_cb:
+        status_cb("Sårbarhetsskanning av %s (%s)…" % (slug, run_id))
+    runner.join(timeout=6 * 3600)
+    return getattr(runner, "status", "") == "completed", len(getattr(runner, "confirmed", None) or [])
 
 
 def schedule_list():
@@ -256,7 +342,8 @@ def schedule_list():
         try:
             cur = conn.execute(
                 "SELECT id, project, branch, run_security, run_ponytail, "
-                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider "
+                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider, "
+                "scope, targets, run_harness, harness_profile, harness_issues "
                 "FROM schedules ORDER BY project ASC"
             )
             for row in cur.fetchall():
@@ -282,6 +369,7 @@ def schedule_list():
                     "run_resolve": bool(row[15]) if (len(row) > 15 and row[15] is not None) else False,
                     "provider": row[16] or "",
                     "running": is_running,
+                    **_multi_fields(row),
                 })
         finally:
             conn.close()
@@ -296,7 +384,8 @@ def schedule_get(job_id):
         try:
             cur = conn.execute(
                 "SELECT id, project, branch, run_security, run_ponytail, "
-                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider "
+                "interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider, "
+                "scope, targets, run_harness, harness_profile, harness_issues "
                 "FROM schedules WHERE id = ?", (job_id,)
             )
             row = cur.fetchone()
@@ -323,6 +412,7 @@ def schedule_get(job_id):
                 "run_resolve": bool(row[15]) if (len(row) > 15 and row[15] is not None) else False,
                 "provider": row[16] or "",
                 "running": is_running,
+                **_multi_fields(row),
             }
         finally:
             conn.close()
@@ -347,15 +437,38 @@ def schedule_save(job_data):
     run_time = (job_data.get("run_time") or "").strip()
     sec_mode = (job_data.get("sec_mode") or "").strip().lower()
 
-    prod_server = (job_data.get("prod_server") or "").strip()
-    prod_token_input = job_data.get("prod_token")
+    # Omfång: ett repo, valda repon eller alla repon i kontot – plus schemalagd sårbarhetsskanning.
+    prev = schedule_get(job_id) or {}
+    scope = str(job_data.get("scope") or prev.get("scope") or "single").strip().lower()
+    if scope not in SCHEDULE_SCOPES:
+        raise ValueError("Invalid schedule scope")
+    targets = _clean_targets(job_data["targets"]) if "targets" in job_data else list(prev.get("targets") or [])
+    run_harness = 1 if job_data.get("run_harness", prev.get("run_harness", False)) else 0
+    harness_profile = str(job_data.get("harness_profile") or prev.get("harness_profile") or "standard")
+    harness_profile = harness_profile if harness_profile in HARNESS_PROFILES else "standard"
+    harness_issues = 1 if job_data.get("harness_issues", prev.get("harness_issues", False)) else 0
+    if scope == "selected":
+        if not targets:
+            raise ValueError("Select at least one repository")
+        project = "%d repos: %s" % (len(targets), ", ".join(targets[:3]) + (" …" if len(targets) > 3 else ""))
+    elif scope == "all":
+        project = "All repositories" + (" (%s)" % provider.capitalize() if provider else "")
+    else:
+        targets = []
+        project = project or prev.get("project", "")
+        if not project:
+            raise ValueError("Select a repository")
+    multi = scope != "single"
+
+    prod_server = "" if multi else (job_data.get("prod_server") or "").strip()
+    prod_token_input = None if multi else job_data.get("prod_token")
     # Tomt tokenfält i formuläret betyder "oförändrad", aldrig "rensa" (Issue #153).
     if not isinstance(prod_token_input, str) or not prod_token_input.strip():
         prod_token_input = None
-    pt_mode_stored = bool(config.project_target_get(project).get("sec_mode")) if project else False
+    pt_mode_stored = bool(config.project_target_get(project).get("sec_mode")) if (project and not multi) else False
 
     # Om ingen prod_server eller sec_mode angavs i jobbet, kolla om det finns sparat för projektet i project_targets
-    if not prod_server or not sec_mode:
+    if not multi and (not prod_server or not sec_mode):
         pt = config.project_target_get(project)
         if not prod_server and pt.get("prod_server"):
             prod_server = pt["prod_server"]
@@ -428,7 +541,7 @@ def schedule_save(job_data):
 
     # Spara även till centrala project_targets
     # Ett schema får aldrig radera projektets token eller sänka dess sparade läge (Issue #153).
-    if prod_server or prod_token:
+    if (prod_server or prod_token) and not multi:
         config.project_target_set(project, prod_server, prod_token or None,
                                   sec_mode=None if pt_mode_stored else sec_mode)
 
@@ -450,6 +563,9 @@ def schedule_save(job_data):
                 (job_id, project, branch, run_security, run_ponytail,
                  interval_hours, next_run, last_run, last_status, enabled, prod_server, prod_token, run_time, run_test, sec_mode, run_resolve, provider)
             )
+            conn.execute("UPDATE schedules SET scope=?, targets=?, run_harness=?, harness_profile=?, "
+                         "harness_issues=? WHERE id=?",
+                         (scope, json.dumps(targets), run_harness, harness_profile, harness_issues, job_id))
             conn.commit()
         finally:
             conn.close()
@@ -850,6 +966,52 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
     issue-text i ett publikt repo kan annars skrivas av vem som helst. Varje fix görs
     på en egen gren från en ren arbetsyta, testas, och pushas som PR/MR först när
     testerna gått igenom. Issuet stängs inte här – det gör PR:en när den mergas."""
+    from .codex import gitops
+
+    try:
+        provider = _provider_for(project_slug, provider)
+    except ValueError as e:
+        return 0, [str(e)]
+    issues = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider)
+    login = _token_login(provider) if issues else ""
+    issues = [i for i in (issues or [])
+              if STUDIO_ISSUE_LABEL in [str(l) for l in (i.get("labels") or [])]
+              and login and _issue_author(i) == login]
+    if not issues:
+        return 0, []
+    base_branch = gitops.git_current_branch()
+    if not base_branch or base_branch == "HEAD":
+        return 0, ["Ingen utcheckad gren – auto-fix hoppades över"]
+    rc, base_commit, err = gitops._git(["rev-parse", "HEAD"])
+    if rc != 0 or not base_commit:
+        return 0, ["Kunde inte läsa HEAD – auto-fix hoppades över: %s" % err]
+
+    # Issue #193: allt sker i en egen worktree från den committade basen. Användarens
+    # checkout (osparade ändringar, andra filer) rörs aldrig, och bara agentens
+    # ändringar kan hamna i committen.
+    import shutil
+    import tempfile
+    from .config import workspace_override
+    clone = code_workspace_root()
+    holder = tempfile.mkdtemp(prefix="ollama-studio-fix-")
+    worktree = os.path.join(holder, "wt")
+    rc, _out, err = gitops._git(["worktree", "add", "--detach", worktree, base_commit])
+    if rc != 0:
+        shutil.rmtree(holder, ignore_errors=True)
+        return 0, ["Kunde inte skapa en isolerad arbetskopia – auto-fix hoppades över: %s" % err]
+    try:
+        with workspace_override(worktree):
+            return _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commit,
+                                        status_cb=status_cb, base_url=base_url)
+    finally:
+        gitops._git(["worktree", "remove", "--force", worktree], cwd=clone)
+        gitops._git(["worktree", "prune"], cwd=clone)
+        shutil.rmtree(holder, ignore_errors=True)
+
+
+def _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commit, status_cb=None,
+                         base_url=None):
+    """Själva fix-loopen; körs med arbetsytan pekad på en isolerad worktree."""
     from .codex.router import select_best_model_for_task
     from .codex import gitops
     from .codex import testing
@@ -863,24 +1025,7 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
 
     def discard_changes():
         git("reset", "--hard", "-q", "HEAD")
-        git("clean", "-fdq")
-
-    try:
-        provider = _provider_for(project_slug, provider)
-    except ValueError as e:
-        return 0, [str(e)]
-    issues = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider)
-    login = _token_login(provider) if issues else ""
-    issues = [i for i in (issues or [])
-              if STUDIO_ISSUE_LABEL in [str(l) for l in (i.get("labels") or [])]
-              and login and _issue_author(i) == login]
-    if not issues:
-        return 0, []
-    if dirty():
-        return 0, ["Arbetsytan har osparade ändringar – auto-fix hoppades över"]
-    base_branch = gitops.git_current_branch()
-    if not base_branch or base_branch == "HEAD":
-        return 0, ["Ingen utcheckad gren – auto-fix hoppades över"]
+        git("clean", "-fdq")             # bara i den egna worktreen – aldrig användarens klon
 
     # Hämta installerade lokala modeller för att ge till routern
     installed_local = []
@@ -1007,9 +1152,9 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
         except Exception as e:
             errors.append("Issue #%s: %s" % (iid, e))
         finally:
-            # Nästa issue börjar alltid från ren bas-gren (Issue #127).
+            # Nästa issue börjar alltid från den rena basen (Issue #127).
             discard_changes()
-            git("checkout", "-q", base_branch)
+            git("checkout", "-q", "--detach", base_commit)
             discard_changes()
 
     return resolved_count, errors
@@ -1173,21 +1318,65 @@ def _execute_job(job_id):
         # Claim tidigt så att next_run flyttas fram även om fel inträffar (Issue #39)
         _update_job_status(job_id, status="Kör granskning…", next_run=next_run)
 
-        ok, summary, sec, pny = run_headless_audit(
-            project=job["project"],
-            branch=job.get("branch", ""),
-            run_security=job.get("run_security", True),
-            run_ponytail=job.get("run_ponytail", True),
-            run_test=job.get("run_test", True),
-            status_cb=on_status,
-            prod_server=target_server,
-            prod_token=target_token,
-            sec_mode=target_mode,
-            run_resolve=job.get("run_resolve", False),
-            provider=job.get("provider", ""),
-        )
+        targets = schedule_targets(job)
+        if not targets:
+            raise RuntimeError("no repositories to audit (check the GitHub/GitLab token)")
+        multi = job.get("scope", "single") != "single"
+        review = job.get("run_security", True) or job.get("run_ponytail", True) or \
+            job.get("run_test", True) or job.get("run_resolve", False)
+        ok_count, harness_found, notes = 0, 0, []
+        for idx, (slug, provider) in enumerate(targets, 1):
+            prefix = ("[%d/%d] %s: " % (idx, len(targets), slug)) if multi else ""
+
+            def on_repo_status(msg, _p=prefix):
+                on_status(_p + msg)
+            repo_ok, summary = True, []
+            try:
+                if review:
+                    if multi:
+                        eff_t = config.effective_project_target(slug)
+                        srv, tok, mode = eff_t.get("prod_server", ""), eff_t.get("prod_token", ""), \
+                            eff_t.get("sec_mode", "safe")
+                    else:
+                        srv, tok, mode = target_server, target_token, target_mode
+                    a_ok, a_sum, _sec, _pny = run_headless_audit(
+                        project=slug,
+                        branch="" if multi else job.get("branch", ""),
+                        run_security=job.get("run_security", True),
+                        run_ponytail=job.get("run_ponytail", True),
+                        run_test=job.get("run_test", True),
+                        status_cb=on_repo_status,
+                        prod_server=srv,
+                        prod_token=tok,
+                        sec_mode=mode,
+                        run_resolve=job.get("run_resolve", False),
+                        provider=provider,
+                    )
+                    repo_ok = repo_ok and a_ok
+                    summary.append(a_sum)
+                if job.get("run_harness"):
+                    h_ok, found = _run_harness_scan(slug, provider, job.get("harness_profile", "standard"),
+                                                    bool(job.get("harness_issues")), status_cb=on_repo_status)
+                    harness_found += found
+                    repo_ok = repo_ok and h_ok
+                    summary.append("harness: %d confirmed" % found if h_ok else "harness failed")
+            except Exception as e:
+                repo_ok = False
+                summary.append("error: %s" % e)
+                log.warning("schedule %s: %s failed: %s", job_id, slug, e)
+            ok_count += 1 if repo_ok else 0
+            notes.append("%s – %s" % (slug, "; ".join(summary) or "nothing to run"))
         finish_str = time.strftime("%Y-%m-%d %H:%M")
-        status_text = ("%s (%s)" % (summary, finish_str)) if ok else ("Fel: %s (%s)" % (summary, finish_str))
+        if multi:
+            status_text = "%d/%d repos OK%s (%s)" % (
+                ok_count, len(targets),
+                (", %d confirmed vulnerabilities" % harness_found) if job.get("run_harness") else "", finish_str)
+            if ok_count < len(targets):
+                status_text += " · " + " | ".join(n for n in notes if "error" in n or "failed" in n)[:400]
+        else:
+            ok = ok_count == 1
+            text = "; ".join(notes[0].split(" – ", 1)[1:]) if notes else ""
+            status_text = ("%s (%s)" % (text, finish_str)) if ok else ("Fel: %s (%s)" % (text, finish_str))
         _update_job_status(job_id, status=status_text, last_run=time.time(), next_run=next_run)
     except Exception as e:
         finish_str = time.strftime("%Y-%m-%d %H:%M")

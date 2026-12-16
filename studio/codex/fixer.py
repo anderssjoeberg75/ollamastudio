@@ -105,6 +105,14 @@ def init_fixer_db():
             conn.close()
 
 
+# Största fil som skickas för en helfils-patch; större filer patchas inte (Issue #195).
+MAX_PATCH_CHARS = 60000
+
+
+class _SkipPatch(Exception):
+    pass
+
+
 class IssueFixerRunner(threading.Thread):
     def __init__(self, fix_id, repo, issue_number, issue_title="", issue_body=""):
         super().__init__(daemon=True)
@@ -212,10 +220,17 @@ class IssueFixerRunner(threading.Thread):
             # 4. Läs källkod
             file_content = ""
             original_code = ""
+            too_large = False
             if full_path and os.path.isfile(full_path):
+                # Hela filen – modellen skriver om hela filen, så en trunkerad läsning
+                # skulle radera allt efter gränsen (Issue #195).
                 with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
-                    file_content = fh.read(15000)
+                    file_content = fh.read()
                 original_code = file_content
+                if len(file_content) > MAX_PATCH_CHARS:
+                    too_large = True
+                    self._log(f"{target_file} is too large for a whole-file patch "
+                              f"({len(file_content)} > {MAX_PATCH_CHARS} chars) – no patch applied.")
 
             # 5. Fråga OmniRoute / LLM om minimal och säker patch
             self._log("Consulting AI model (auto/best-coding via OmniRoute) for verified fix patch...")
@@ -231,6 +246,8 @@ class IssueFixerRunner(threading.Thread):
 
             updated_code = ""
             try:
+                if too_large:
+                    raise _SkipPatch()
                 raw_text = _ask_model(prompt)
                 tok_count = getattr(_ask_model, "last_usage", 0) or (len(prompt) + 2000) // 4
                 self.tokens_used += tok_count
@@ -239,8 +256,15 @@ class IssueFixerRunner(threading.Thread):
                     updated_code = match.group(1)
                 else:
                     self._log("Model response contained no fenced code block; no patch applied.")
+            except _SkipPatch:
+                pass
             except Exception as e:
                 self._log(f"OmniRoute request failed: {e}")
+
+            if updated_code and len(original_code) > 200 and len(updated_code) < 0.5 * len(original_code):
+                self._log(f"Rejected the model's answer: {len(updated_code)} chars for a "
+                          f"{len(original_code)}-char file looks truncated – no patch applied.")
+                updated_code = ""
 
             patched = False
             if full_path and updated_code and len(updated_code) > 20:

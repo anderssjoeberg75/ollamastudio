@@ -6,6 +6,22 @@ import os
 import stat
 
 
+def protected_paths():
+    """Filer med hemligheter i klartext: inställningsdatabasen (med SQLite-sidofiler) och
+    den genererade åtkomsttokenen. Läses vid varje anrop – DB_PATH kan ändras (Issue #192)."""
+    from .. import config
+    db = os.path.realpath(config.DB_PATH)
+    token = os.path.realpath(os.path.join(os.path.dirname(config.DB_PATH), ".ollama_studio_token"))
+    return {db, db + "-journal", db + "-wal", db + "-shm", token}
+
+
+def is_protected(path):
+    try:
+        return os.path.realpath(path) in protected_paths()
+    except Exception:
+        return True
+
+
 def is_safe_regular_file(root_real, full):
     """Sant för en vanlig fil (inte symlänk, FIFO, enhet) som ligger inom root_real."""
     try:
@@ -15,6 +31,8 @@ def is_safe_regular_file(root_real, full):
     if not stat.S_ISREG(st.st_mode):
         return False
     real = os.path.realpath(full)
+    if real in protected_paths():
+        return False
     try:
         return os.path.commonpath([root_real, real]) == root_real
     except ValueError:

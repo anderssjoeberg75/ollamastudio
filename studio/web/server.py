@@ -59,7 +59,7 @@ from studio.huggingface_bridge import HF, HF_SEARCH_LIMIT
 from studio.memory import (
     _mem0_call, _mem0_items, _mem0_scope, mem0_add, mem0_clear, mem0_context,
     mem0_delete, mem0_delete_request, mem0_list, mem0_search)
-from studio.models import model_search
+from studio.models import model_search, ollama_library_all
 from studio.selfupdate import _restart_process, self_update
 from studio.sysinfo import gather_system
 from studio.training import TRAIN, train_job_current, train_status
@@ -120,6 +120,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if not self._host_ok():
             return self._send_json({"error": "bad host"}, 403)
         path = self.path.split("?", 1)[0]
+        if path.startswith("/vendor/"):
+            return self._send_vendor(path[len("/vendor/"):])     # typsnitt/ikoner, publika
         if path in ("/", "/index.html"):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -251,6 +253,20 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 issues = github_list_issues(project_slug=slug, state=state)
                 return self._send_json({"issues": issues, "repo": slug})
 
+            if path == "/api/harness/repos":
+                # Alla repon tokenerna når – publika och privata – oberoende av om Codex är på.
+                out = {}
+                for key, fn in (("github", github_list_repos), ("gitlab", gitlab_list_repos)):
+                    try:
+                        items, err = fn()
+                    except Exception as e:
+                        items, err = [], str(e)
+                    out[key] = {"repos": [{"slug": r.get("slug"), "name": r.get("name") or r.get("slug"),
+                                           "private": bool(r.get("private"))}
+                                          for r in items or [] if r.get("slug")],
+                                "error": err}
+                return self._send_json(out)
+
             if path in ("/api/github/repos", "/api/gitlab/repos"):
                 if not code_toggle_on():
                     return self._send_json({"repos": [], "error": "Codex är av"}, 400)
@@ -297,6 +313,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 info = TRAIN.inspect_jsonl(text)
                 info["path"] = rel
                 return self._send_json(info)
+
+            if path == "/api/library":
+                # Alla modeller som går att hämta till Ollama (cachat, med reservlista).
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                force = q.get("refresh", ["0"])[0] in ("1", "true")
+                return self._send_json(ollama_library_all(force=force))
 
             if path == "/api/search":
                 # Ett sökfält för allt: Ollamas bibliotek + Hugging Face.
@@ -524,7 +546,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 return self._send_json({"ok": False, "error": str(e)}, 500)
 
         if path == "/api/schedule/jobs":
-            saved = schedule_save(data if isinstance(data, dict) else {})
+            try:
+                saved = schedule_save(data if isinstance(data, dict) else {})
+            except ValueError as e:
+                return self._send_json({"ok": False, "error": str(e)}, 400)
             return self._send_json({"ok": True, "job": saved})
 
         if path == "/api/gitlab/targets":
@@ -578,6 +603,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
             pentest_allow_any = data.get("pentest_allow_any", False)
             pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
+            provider = _s(data, "provider").lower() or "github"
+            from studio.harness.engine import HARNESS_PROVIDERS
+            if provider not in HARNESS_PROVIDERS:
+                return self._send_json({"error": "okänd leverantör: %s" % provider}, 400)
             from studio.harness import start_vulnerability_harness
             run_id = start_vulnerability_harness(
                 project=proj or "local-workspace",
@@ -593,7 +622,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 pentest_targets=pentest_targets or None,
                 pentest_mode=pentest_mode or None,
                 pentest_only=pentest_only,
-                pentest_allow_any=pentest_allow_any
+                pentest_allow_any=pentest_allow_any,
+                provider=provider
             )
             return self._send_json({"ok": True, "run_id": run_id})
 
@@ -602,7 +632,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             raw_num = data.get("issue_number")
             try:
                 issue_number = int(raw_num)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 return self._send_json({"error": "ogiltigt issue_number"}, 400)
             issue_title = str(data.get("issue_title", "")).strip()
             issue_body = str(data.get("issue_body", "")).strip()
@@ -695,6 +725,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             if not code_toggle_on():   # skisslage funkar utan arbetsyta
                 return self._send_json({"error": "Codex är inte påslagen"}, 400)
             model = _s(data, "model")
+            if not isinstance(data.get("messages") or [], list):
+                return self._send_json({"error": "messages måste vara en lista"}, 400)
             messages = [m for m in (data.get("messages") or [])
                         if isinstance(m, dict) and m.get("content")]
             if not model or not messages:
@@ -745,7 +777,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             else:
                 try:
                     index = int(data.get("index"))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return self._send_json({"ok": False, "error": "index eller "
                                             "backend krävs"}, 400)
                 ok, info = unload_gpu(index)
@@ -826,6 +858,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/chat":
             model = _s(data, "model")
             messages = data.get("messages") or []
+            if not isinstance(messages, list):
+                return self._send_json({"error": "messages måste vara en lista"}, 400)
             if not model or not messages:
                 return self._send_json({"error": "model och messages krävs"}, 400)
             opts = data.get("options")

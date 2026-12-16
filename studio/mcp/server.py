@@ -14,7 +14,7 @@ import urllib.request
 from ..config import OLLAMA_URL, code_enabled, code_mode, code_workspace_root, setting_bool
 from ..codex.commands import code_run_enabled, run_command
 from ..codex.gitlab import gitlab_create_issue
-from ..codex.gitops import git_status_info
+from ..codex.gitops import git_remote_info, git_status_info
 from ..codex.sandbox import sandbox_info
 from ..codex.workspace import ws_current, ws_edit_file, ws_read_file, ws_write_file
 
@@ -122,13 +122,22 @@ MCP_TOOLS = [
 ]
 
 
+def _backend_url():
+    """Den konfigurerade primära backenden vid anropet – samma som webb-UI:t (Issue #205)."""
+    from studio import backends
+    try:
+        return (backends.PRIMARY.get("url") or OLLAMA_URL).rstrip("/")
+    except Exception:
+        return OLLAMA_URL.rstrip("/")
+
+
 def handle_tool_call(name, args):
     """Kör det efterfrågade MCP-verktyget."""
     args = args or {}
 
     if name == "ollama_list_models":
         try:
-            req = urllib.request.Request(f"{OLLAMA_URL}/api/tags")
+            req = urllib.request.Request(f"{_backend_url()}/api/tags")
             with urllib.request.urlopen(req, timeout=5) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 models = [m.get("name") for m in data.get("models", [])]
@@ -145,7 +154,7 @@ def handle_tool_call(name, args):
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False
             }).encode("utf-8")
-            req = urllib.request.Request(f"{OLLAMA_URL}/api/chat", data=payload,
+            req = urllib.request.Request(f"{_backend_url()}/api/chat", data=payload,
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -207,10 +216,17 @@ def handle_tool_call(name, args):
         return json.dumps(info, indent=2, ensure_ascii=False)
 
     if name == "gitlab_create_issue":
+        # MCP har ingen godkännandekanal: bara läget full, och bara mot arbetsytans
+        # egen GitLab-remote (Issue #191).
+        if code_mode() != "full":
+            raise ValueError("Codex is in %s mode; MCP issues require full" % code_mode())
+        info = git_remote_info() or {}
+        if info.get("provider") != "gitlab" or not info.get("slug"):
+            raise ValueError("The workspace remote is not a GitLab project")
         title = args.get("title", "")
         desc = args.get("description", "")
         labels = args.get("labels", "security")
-        ok, res = gitlab_create_issue(title, desc, labels=labels)
+        ok, res = gitlab_create_issue(title, desc, labels=labels, project_slug=info["slug"])
         if not ok:
             raise ValueError(f"Error creating issue: {res}")
         return f"Issue created: {res}"

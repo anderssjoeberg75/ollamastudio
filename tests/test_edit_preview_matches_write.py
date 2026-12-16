@@ -50,3 +50,21 @@ class EditPreviewTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BatchPreviewTests(EditPreviewTests):
+    """Batch-förhandsvisningen i CRLF-filer visar bara den verkliga ändringen (Issue #201)."""
+
+    def test_crlf_batch_preview_shows_one_change(self):
+        path = os.path.join(self.tmp.name, "w.txt")
+        with open(path, "wb") as f:
+            f.write(b"a\r\nb\r\nc\r\nd\r\n")
+        ctx = Ctx()
+        out, ev = agent_tool_exec("edit_file", {"path": "w.txt", "edits": [{"old_text": "b", "new_text": "B"}]}, ctx)
+        self.assertTrue(ev.get("wrote"), out)
+        lines = ctx.previews[0].splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith("-") and not l.startswith("---")]), 1)
+        self.assertEqual(len([l for l in lines if l.startswith("+") and not l.startswith("+++")]), 1)
+        self.assertEqual(ctx.previews[0], ev["diff"])
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"a\r\nB\r\nc\r\nd\r\n")

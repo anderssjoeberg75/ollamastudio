@@ -56,6 +56,10 @@ def ws_resolve(rel):
     full = os.path.realpath(os.path.join(root, rel))
     if full != root and not full.startswith(root + os.sep):
         raise ValueError("The path is outside the workspace")
+    from .safefs import protected_paths
+    if full in protected_paths():
+        # Inställningsdatabasen och tokenfilen innehåller hemligheter (Issue #192).
+        raise ValueError("Protected file: %s holds Ollama Studio's secrets" % os.path.basename(full))
     return full
 
 
@@ -69,10 +73,14 @@ def ws_list_dir(rel="."):
     if not os.path.isdir(full):
         raise ValueError("Inte en mapp: " + rel)
     dirs, files = [], []
+    from .safefs import protected_paths
+    protected = protected_paths()
     for name in sorted(os.listdir(full)):
         if name in CODE_SKIP_DIRS:
             continue
         p = os.path.join(full, name)
+        if os.path.realpath(p) in protected:
+            continue
         if os.path.isdir(p):
             dirs.append(name + "/")
         else:
@@ -351,6 +359,19 @@ def apply_batch(text, edits):
     return modified, applied_count, errors
 
 
+def compute_batch(cur, edits):
+    """Ren funktion: (nytt innehåll, antal ändringar) för en batch, inklusive CRLF-
+    återställning. Delas av förhandsvisningen och skrivningen (Issue #201)."""
+    modified, applied_count, errors = apply_batch(cur, edits)
+    if errors:
+        raise ValueError("; ".join(errors) + (" (applied %d changes before the error)" % applied_count
+                                              if applied_count else ""))
+    # Issue #46: Bevara CRLF om originalfilen använde det
+    if "\r\n" in cur:
+        modified = modified.replace("\n", "\r\n")
+    return modified, applied_count
+
+
 def ws_edit_file_batch(rel, edits):
     """Applicera en lista med kirurgiska sök-och-ersätt ändringar [{old_text, new_text}, ...]
     i filen sekventiellt i ett enda svep (Issue #46, #58, #59)."""
@@ -362,17 +383,10 @@ def ws_edit_file_batch(rel, edits):
         raise ValueError("No such file: " + rel)
     cur_raw, cur = _read_text_strict(full)
 
-    modified, applied_count, errors = apply_batch(cur, edits)
-
-    if errors:
-        raise ValueError("; ".join(errors) + (" (applied %d changes before the error)" % applied_count if applied_count else ""))
+    modified, applied_count = compute_batch(cur, edits)
 
     if len(modified.encode("utf-8")) > CODE_MAX_EDIT_BYTES:
         raise ValueError("Content too large (>%d B)" % CODE_MAX_EDIT_BYTES)
-
-    # Issue #46: Bevara CRLF om originalfilen använde det
-    if "\r\n" in cur:
-        modified = modified.replace("\n", "\r\n")
 
     with open(full, "w", encoding="utf-8", newline="") as f:
         f.write(modified)
@@ -413,8 +427,13 @@ def undo_push(rel, before):
     # Posten minns sin arbetsyta: en headless-körning i ett annat repo får aldrig
     # ångras mot huvudarbetsytans samnamnade filer (Issue #145).
     root = _undo_root()
+    try:
+        real = os.path.realpath(os.path.join(root, rel)) if root else ""
+    except Exception:
+        real = ""
     with _undo_lock:
-        _undo_stack.append({"path": rel, "before": before, "root": root})
+        # real: var filen faktiskt låg vid skrivningen – Ångra vägrar om den flyttat (Issue #188).
+        _undo_stack.append({"path": rel, "before": before, "root": root, "real": real})
         del _undo_stack[:-CODE_UNDO_MAX]
 
 
@@ -449,6 +468,15 @@ def undo_file(rel):
         item = _undo_stack.pop(idx)
     try:
         full = ws_resolve(item["path"])     # posten hör till den aktuella roten (se ovan)
+        try:
+            _ws_guard_write(full)
+            if item.get("real") and os.path.realpath(full) != item["real"]:
+                raise ValueError("The path now points somewhere else (a directory was replaced "
+                                 "by a link) – refusing to undo %s" % item["path"])
+        except ValueError as e:
+            with _undo_lock:
+                _undo_stack.append(item)
+            return False, str(e)
         if item["before"] is None:
             if os.path.isfile(full):
                 os.remove(full)
@@ -456,7 +484,8 @@ def undo_file(rel):
         before = item["before"]
         if isinstance(before, str):
             before = before.encode("utf-8")
-        with open(full, "wb") as f:
+        fd = os.open(full, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        with os.fdopen(fd, "wb") as f:
             f.write(before)
         return True, "Restored %s to the content before the change" % item["path"]
     except Exception as e:

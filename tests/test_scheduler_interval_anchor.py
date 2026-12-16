@@ -1,4 +1,6 @@
 """Recurring jobs retain their interval after each scheduled run."""
+import os
+import time
 import unittest
 from unittest.mock import patch
 
@@ -39,3 +41,36 @@ class ScheduleAnchorTests(unittest.TestCase):
                 patch.object(scheduler.time, "time", return_value=1000.0):
             scheduler._execute_job("j")
         self.assertEqual(update.call_args.kwargs["next_run"], 130600.0)
+
+
+@unittest.skipUnless(hasattr(time, "tzset"), "tzset saknas")
+class DaylightSavingTests(unittest.TestCase):
+    """Ett fast klockslag ska inte driva en timme vid sommar-/vintertid (Issue #204)."""
+
+    def setUp(self):
+        old = os.environ.get("TZ")
+        os.environ["TZ"] = "Europe/Stockholm"
+        time.tzset()
+
+        def restore():
+            if old is None:
+                os.environ.pop("TZ", None)
+            else:
+                os.environ["TZ"] = old
+            time.tzset()
+        self.addCleanup(restore)
+
+    def _chain(self, start):
+        import datetime
+        nr = datetime.datetime(*start, 2, 0).timestamp()
+        hours = []
+        for _ in range(5):
+            nr = scheduler.compute_next_run(24, "02:00", from_time=nr + 5, anchor=nr)
+            hours.append(datetime.datetime.fromtimestamp(nr).hour)
+        return hours
+
+    def test_daily_two_oclock_survives_autumn_and_spring_changes(self):
+        self.assertEqual(self._chain((2026, 10, 23)), [2] * 5)
+        # 2026-03-29 finns inget 02:00 (klockan hoppar till 03:00) – dagen efter är det 02:00 igen.
+        self.assertEqual(self._chain((2026, 3, 27)), [2, 3, 2, 2, 2])
+

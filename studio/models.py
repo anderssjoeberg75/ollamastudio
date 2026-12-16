@@ -130,6 +130,140 @@ def ollama_library_search(query, limit=20, timeout=8):
     return found
 
 
+# --------------------------------------------------------------------------
+# Hela biblioteket (ollama.com/library): alla modeller som går att hämta, med
+# varje storleksvariant och dess ungefärliga minnesbehov. Används av modellistan
+# så att den alltid är aktuell; hårdvarufiltret i UI:t räknar per variant.
+# --------------------------------------------------------------------------
+OLLAMA_FULL_LIBRARY_URL = "https://ollama.com/library"
+FULL_LIBRARY_TTL = 6 * 3600
+_full_library_cache = {}
+_full_library_lock = threading.Lock()
+
+_CAPABILITIES = ("tools", "thinking", "vision", "embedding", "audio", "cloud")
+# 8b, 0.6b, 101m, 8x7b (MoE), e2b (effektiva parametrar, t.ex. gemma3n)
+_VARIANT_RE = re.compile(r"^(?:(\d+)x)?(e)?(\d+(?:\.\d+)?)([bm])$")
+_SPAN_RE = re.compile(r"<span[^>]*>([^<]*)</span>")
+_PULLS_RE = re.compile(r"([\d.]+)\s*([KMB]?)$")
+# Ungefär 4-bitarskvantiserad vikt (Ollamas standard) inklusive overhead per miljard parametrar.
+BYTES_PER_B_PARAM = int(0.62 * 1024 ** 3)
+
+
+def variant_params(tag):
+    """Ungefärligt antal miljarder parametrar för en storlekstagg, annars None.
+
+    MoE (8x7b) delar lager mellan experterna: ~83 % av N×M (Mixtral 8x7b = 46,7B).
+    Effektiva storlekar (e2b) har fler faktiska vikter än namnet säger (~2,5×)."""
+    m = _VARIANT_RE.match((tag or "").strip().lower())
+    if not m:
+        return None
+    experts, effective, num, unit = m.groups()
+    n = float(num) / (1000.0 if unit == "m" else 1.0)
+    if experts:
+        n = int(experts) * n * 0.83
+    if effective:
+        n *= 2.5
+    return round(n, 3)
+
+
+def _variant(name, tag):
+    params = variant_params(tag)
+    return {"tag": tag, "pull": "%s:%s" % (name, tag), "params_b": params,
+            "est_bytes": int(params * BYTES_PER_B_PARAM) if params else 0}
+
+
+def _pulls_count(text):
+    m = _PULLS_RE.match((text or "").strip())
+    if not m:
+        return 0
+    mult = {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}[m.group(2)]
+    return int(float(m.group(1)) * mult)
+
+
+def parse_library_page(html):
+    """Alla modeller på ollama.com/library: [{pull, name, desc, sizes, variants,
+    capabilities, cloud_only, pulls, url, source}]. Tolerant mot ändrad markup:
+    varje <li> med en /library/<namn>-länk är en modell, och texten i dess
+    <span>-taggar klassas som förmåga, storlek eller statistik."""
+    out, seen = [], set()
+    for block in re.split(r"(?=<li\b)", html or ""):
+        link = _LIB_LINK_RE.search(block)
+        if not link:
+            continue
+        name = link.group(1)
+        if name in seen:
+            continue
+        seen.add(name)
+        spans = [" ".join(_html.unescape(t).split()) for t in _SPAN_RE.findall(block)]
+        spans = [t for t in spans if t]
+        caps, sizes, pulls = [], [], 0
+        for i, text in enumerate(spans):
+            low = text.lower()
+            if i + 1 < len(spans) and spans[i + 1].lower().startswith("pull"):
+                pulls = _pulls_count(text)      # "47.5M" följt av "Pulls" – inte en storlek
+            elif low in _CAPABILITIES and low not in caps:
+                caps.append(low)
+            elif _VARIANT_RE.match(low) and low not in sizes:
+                sizes.append(low)
+        desc = ""
+        for raw in _LIB_DESC_RE.findall(block):
+            text = " ".join(_strip_html(_LIB_TAG_STRIP_RE.sub(" ", raw)).split())
+            if text and not re.search(r"\bPulls?\b", text) and len(text) > len(desc):
+                desc = text
+        out.append({
+            "pull": name, "name": name, "desc": desc[:300], "sizes": sizes,
+            "variants": [_variant(name, t) for t in sizes],
+            "capabilities": [c for c in caps if c != "cloud"],
+            "cloud": "cloud" in caps, "cloud_only": "cloud" in caps and not sizes,
+            "pulls": pulls, "source": "ollama",
+            "url": "https://ollama.com/library/" + name,
+        })
+    return out
+
+
+def _fetch_library_html(timeout=15):
+    req = urllib.request.Request(OLLAMA_FULL_LIBRARY_URL, headers={
+        "User-Agent": "OllamaStudio/1.0", "Accept": "text/html"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(4_000_000).decode("utf-8", errors="replace")
+
+
+def _builtin_library():
+    """Den inbyggda katalogen i samma form – används utan internet."""
+    out = []
+    for item in CATALOG:
+        name, _, tag = item["pull"].partition(":")
+        tag = tag or next((t for t in re.findall(r"(\d+(?:\.\d+)?[bm])\b", item.get("name", "").lower())), "")
+        variant = _variant(name, tag) if tag else {"tag": "latest", "pull": item["pull"],
+                                                   "params_b": None, "est_bytes": 0}
+        variant["pull"] = item["pull"]
+        out.append(dict(item, sizes=[tag] if tag else [], variants=[variant], capabilities=[],
+                        cloud=False, cloud_only=False, pulls=0, source="ollama",
+                        url="https://ollama.com/library/" + name))
+    return out
+
+
+def ollama_library_all(force=False):
+    """Hela biblioteket, cachat i FULL_LIBRARY_TTL. Aldrig undantag: utan nät (eller
+    om sidan inte gick att tolka) returneras den inbyggda katalogen med source=builtin."""
+    now = time.time()
+    with _full_library_lock:
+        hit = _full_library_cache.get("all")
+        if hit and not force and now - hit["fetched_at"] < FULL_LIBRARY_TTL:
+            return hit
+    try:
+        found = parse_library_page(_fetch_library_html())
+    except Exception as e:
+        _log.info("Ollama library unavailable (%s) – using built-in catalog", e)
+        found = []
+    if not found:
+        return {"source": "builtin", "fetched_at": now, "models": _builtin_library()}
+    result = {"source": "ollama.com", "fetched_at": now, "models": found}
+    with _full_library_lock:
+        _full_library_cache["all"] = result
+    return result
+
+
 def catalog_matches(query, limit=20):
     """Träffar ur den inbyggda katalogen (fungerar utan internet)."""
     q = (query or "").strip().lower()

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from studio import scheduler
-from studio.config import workspace_override
+from studio.config import code_workspace_root, workspace_override
 
 HAS_GIT = shutil.which("git") is not None
 OWN = {"iid": 1, "title": "Fix x", "description": "d", "labels": ["security", "ollama-studio"], "author": "studio-bot"}
@@ -56,10 +56,14 @@ class ResolvePassTests(unittest.TestCase):
             setattr(self, target.rsplit(".", 1)[1], p.start())
             self.addCleanup(p.stop)
         self.test_result = (True, "1 passed", "")
+        self.agent_roots = []
 
     def _fix(self, text="done"):
         def run(*a, **k):
-            with open(os.path.join(self.root, "app.py"), "w") as f:
+            # Agenten skriver i sin egen arbetsyta – en isolerad worktree (Issue #193).
+            ws = code_workspace_root()
+            self.agent_roots.append(ws)
+            with open(os.path.join(ws, "app.py"), "w") as f:
                 f.write("x = 2\n")
             return (0, None, text)
         return run
@@ -98,14 +102,35 @@ class ResolvePassTests(unittest.TestCase):
                 with open(os.path.join(self.root, "app.py")) as f:
                     self.assertEqual(f.read(), "x = 1\n")
 
-    def test_dirty_workspace_is_never_committed(self):
+    def test_users_uncommitted_work_is_never_touched_or_pushed(self):
+        # Issue #193: passet körs i en egen worktree – användarens klon rörs aldrig.
         with open(os.path.join(self.root, "local.txt"), "w") as f:
             f.write("user work")
+        with open(os.path.join(self.root, "app.py"), "w") as f:
+            f.write("x = 'user edit'\n")
         (count, errors), run = self._resolve([OWN], self._fix())
-        run.assert_not_called()
-        self.assertTrue(os.path.exists(os.path.join(self.root, "local.txt")))
-        self.assertEqual(_git(self.root, "rev-list", "--count", "HEAD"), "1")
-        self.assertTrue(errors)
+        self.assertEqual(count, 1, errors)
+        with open(os.path.join(self.root, "local.txt")) as f:
+            self.assertEqual(f.read(), "user work")
+        with open(os.path.join(self.root, "app.py")) as f:
+            self.assertEqual(f.read(), "x = 'user edit'\n")
+        branch = self.git_push.call_args.args[0]
+        files = _git(self.root, "show", "--name-only", "--format=", branch).split()
+        self.assertEqual(files, ["app.py"])
+        self.assertNotEqual(os.path.realpath(self.agent_roots[0]), os.path.realpath(self.root))
+
+    def test_user_file_created_during_failed_fix_survives(self):
+        def fix(*a, **k):
+            with open(os.path.join(self.root, "user.txt"), "w") as f:
+                f.write("written by the user meanwhile")
+            return (0, "timeout", "")
+        self._resolve([OWN], fix)
+        self.assertTrue(os.path.exists(os.path.join(self.root, "user.txt")))
+
+    def test_worktree_is_removed_afterwards(self):
+        self._resolve([OWN], self._fix())
+        self.assertFalse(os.path.exists(self.agent_roots[0]))
+        self.assertNotIn(self.agent_roots[0], _git(self.root, "worktree", "list"))
 
     def test_already_fixed_reply_does_not_close(self):
         _, _ = self._resolve([OWN], lambda *a, **k: (0, None, "ALREADY_FIXED"))
@@ -118,10 +143,10 @@ class ResolvePassTests(unittest.TestCase):
         def fix(*a, **k):
             state["n"] += 1
             if state["n"] == 1:
-                with open(os.path.join(self.root, "half.py"), "w") as f:
+                with open(os.path.join(code_workspace_root(), "half.py"), "w") as f:
                     f.write("broken")
                 return (0, "model error", "")
-            self.assertFalse(os.path.exists(os.path.join(self.root, "half.py")))
+            self.assertFalse(os.path.exists(os.path.join(code_workspace_root(), "half.py")))
             return self._fix()()
         (count, _), _ = self._resolve([OWN, second], fix)
         self.assertEqual(count, 1)

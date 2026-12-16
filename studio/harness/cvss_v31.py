@@ -88,8 +88,8 @@ def parse_vector(text: str) -> dict[str, str] | None:
         name = name.strip().upper()
         value = value.strip().upper()
         if name in _ALLOWED:
-            if value not in _ALLOWED[name]:
-                return None
+            if value not in _ALLOWED[name] or name in metrics:
+                return None                    # varje metrik exakt en gång (Issue #205)
             metrics[name] = value
         elif name in _IGNORED_METRICS:
             continue

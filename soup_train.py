@@ -377,17 +377,18 @@ def row_preview(row):
     if {"prompt", "chosen"} <= set(row):
         return {"in": _short(row.get("prompt")), "ut": _short(row.get("chosen"))}
     if "messages" in row:
-        msgs = [m for m in row["messages"] if isinstance(m, dict)]
+        msgs = [m for m in (row["messages"] if isinstance(row["messages"], list) else []) if isinstance(m, dict)]
         user = next((m.get("content") for m in msgs if m.get("role") == "user"), "")
         bot = next((m.get("content") for m in msgs if m.get("role") == "assistant"), "")
         return {"in": _short(user), "ut": _short(bot)}
     if "conversations" in row:
-        turns = [t for t in row["conversations"] if isinstance(t, dict)]
+        convs = row["conversations"] if isinstance(row["conversations"], list) else []
+        turns = [t for t in convs if isinstance(t, dict)]
         user = next((t.get("value") for t in turns if t.get("from") in ("human", "user")), "")
         bot = next((t.get("value") for t in turns if t.get("from") in ("gpt", "assistant")), "")
         return {"in": _short(user), "ut": _short(bot)}
     if "instruction" in row:
-        prompt = row.get("instruction", "")
+        prompt = str(row.get("instruction") or "")
         if row.get("input"):
             prompt += "\n" + str(row["input"])
         return {"in": _short(prompt), "ut": _short(row.get("output") or row.get("response"))}

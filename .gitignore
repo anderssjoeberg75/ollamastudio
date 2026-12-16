@@ -33,3 +33,4 @@ graphify-out/
 # coverage
 .coverage
 htmlcov/
+harness-artifacts/

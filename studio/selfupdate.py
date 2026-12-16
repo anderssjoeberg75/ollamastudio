@@ -65,6 +65,10 @@ def _self_update_locked():
                               "(de skulle annars kunna gå förlorade):\n" + (dirty.stdout or dirty.stderr or "").strip(),
                     "restart": False}
         old = _head(d)
+        if not old:
+            # Ingen känd utgångspunkt att återställa till – uppdatera inte (Issue #196).
+            return {"ok": False, "output": "Kunde inte läsa nuvarande commit – uppdaterar inte.",
+                    "restart": False}
         r = _git(d, "pull", "--ff-only")
     except Exception as e:
         return {"ok": False, "output": "git pull gick inte: %s" % e, "restart": False}
@@ -80,25 +84,29 @@ def _self_update_locked():
         # Om repot har ett studio/-paket kontrollerar vi import av studio.web.server och ollama_web,
         # annars (t.ex. minimala testrepon) kompileras alla befintliga python-filer.
         import tempfile
-        with tempfile.TemporaryDirectory() as tmp:
-            test_env = dict(os.environ, OLLAMA_STUDIO_DB=os.path.join(tmp, "check.db"))
-            test_env["PYTHONPATH"] = d + (os.pathsep + test_env["PYTHONPATH"] if "PYTHONPATH" in test_env else "")
-            if os.path.isdir(os.path.join(d, "studio")):
-                chk = subprocess.run(
-                    [sys.executable, "-c", "import studio.web.server, ollama_web"],
-                    cwd=d, env=test_env, capture_output=True, text=True, timeout=60
-                )
-            else:
-                chk = subprocess.run(
-                    [sys.executable, "-m", "compileall", "-q", d],
-                    cwd=d, env=test_env, capture_output=True, text=True, timeout=60
-                )
-        if chk.returncode != 0:
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                test_env = dict(os.environ, OLLAMA_STUDIO_DB=os.path.join(tmp, "check.db"))
+                test_env["PYTHONPATH"] = d + (os.pathsep + test_env["PYTHONPATH"] if "PYTHONPATH" in test_env else "")
+                if os.path.isdir(os.path.join(d, "studio")):
+                    chk = subprocess.run(
+                        [sys.executable, "-c", "import studio.web.server, ollama_web"],
+                        cwd=d, env=test_env, capture_output=True, text=True, timeout=60
+                    )
+                else:
+                    chk = subprocess.run(
+                        [sys.executable, "-m", "compileall", "-q", d],
+                        cwd=d, env=test_env, capture_output=True, text=True, timeout=60
+                    )
+            failed, detail = chk.returncode != 0, (chk.stderr or chk.stdout or "").strip()
+        except (subprocess.TimeoutExpired, OSError) as e:
+            # Kontrollen kunde inte köras – koden räknas som overifierad (Issue #196).
+            failed, detail = True, "the import check failed or timed out: %s" % e
+        if failed:
             if old:
                 _git(d, "reset", "--keep", old, timeout=60)
             return {"ok": False,
-                    "output": "Ny kod importeras inte – återställd, startar INTE om:\n"
-                              + ((chk.stderr or chk.stdout or "").strip()),
+                    "output": "Ny kod importeras inte – återställd, startar INTE om:\n" + detail,
                     "restart": False}
     return {"ok": True, "output": out or "Redan uppdaterad.",
             "restart": not already, "updated": not already}

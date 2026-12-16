@@ -74,6 +74,21 @@ def _inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
+def _remove_planted_git(git_dir, had_git):
+    """Ta bort en .git som containern skapade i en arbetsyta utan repo (Issue #186).
+    Returnerar True om något togs bort."""
+    if had_git or not os.path.lexists(git_dir):
+        return False
+    try:
+        if os.path.isdir(git_dir) and not os.path.islink(git_dir):
+            shutil.rmtree(git_dir)
+        else:
+            os.unlink(git_dir)
+    except OSError as e:
+        _log.warning("could not remove planted .git at %s: %s", git_dir, e)
+    return True
+
+
 def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_root=None):
     """Kör kommandot inuti en Docker-container med cwd monterat till /workspace.
 
@@ -130,7 +145,8 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
     # .git skrivskyddat: kod i containern får inte plantera hooks/fsmonitor som
     # host-gitkommandon sedan kör (Issue #125).
     git_dir = os.path.join(abs_cwd, ".git")
-    if os.path.lexists(git_dir):
+    had_git = os.path.lexists(git_dir)
+    if had_git:
         cmd += ["-v", f"{git_dir}:/workspace/.git:ro"]
 
     # Skicka med ofarliga miljövariabler vid behov
@@ -156,9 +172,14 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
             subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=15)
         except Exception:
             pass
+        _remove_planted_git(git_dir, had_git)
         return False, f"Timeout efter {timeout}s – containern {cname} stoppad"
     except Exception as e:
+        _remove_planted_git(git_dir, had_git)
         return False, f"Kunde inte köra i sandlåda: {e}"
+    if _remove_planted_git(git_dir, had_git):
+        return False, ("[sandbox: %s] blockerat: kommandot skapade .git i arbetsytan – den har tagits bort "
+                       "(host-git skulle annars köra dess filter)" % img)
 
     out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
     out = out.strip()

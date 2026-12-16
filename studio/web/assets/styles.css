@@ -1483,3 +1483,17 @@ textarea {
   border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px; width: 100%; box-sizing: border-box;
 }
 #settingsForm textarea { font-family: var(--font-mono); font-size: 12px; resize: vertical; }
+
+/* Modellistan: storleksvarianter färgade efter hur de passar hårdvaran */
+.variants { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.vchip { font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 999px; cursor: pointer;
+         border: 1px solid var(--border); background: var(--bg-raised); color: var(--fg); }
+.vchip:hover { border-color: var(--accent); }
+.vchip.fit-gpu, .vchip.fit-cpu { border-color: var(--accent); }
+.vchip.fit-slow { color: var(--amber); }
+.vchip.fit-no { color: var(--danger); opacity: .75; }
+.vchip.done { cursor: default; opacity: .7; }
+.chip.cap { background: transparent; border: 1px solid var(--border); }
+.chip.cloud { background: transparent; border: 1px dashed var(--border); }
+#libraryHint a { color: var(--accent-hov); cursor: pointer; }
+#catalogList .card .btn { white-space: nowrap; }

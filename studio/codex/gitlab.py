@@ -266,13 +266,36 @@ def gitlab_create_mr(title, body, target_branch=None, source_branch=None):
         return False, str(e)
 
 
+def _normalize_gl_slug(project_slug):
+    """'grupp/under/projekt' ur en slug, HTTPS-URL eller SSH-URL (Issue #194).
+
+    En URL mot en annan värd än den konfigurerade GitLab-servern ger "" – tokenen
+    skickas aldrig dit."""
+    s = (project_slug or "").strip()
+    if not s:
+        return ""
+    if "://" in s or s.startswith("git@"):
+        s = s.split("/-/", 1)[0]
+        _scheme, host, slug, _url = parse_gitlab_target(s)
+        configured = (urllib.parse.urlsplit(gitlab_base_url() or "").hostname or "").lower()
+        if not host or not configured or host.split("@")[-1].split(":")[0].lower() != configured:
+            return ""
+        s = slug or ""
+    s = s.split("/-/", 1)[0].strip("/")
+    if s.endswith(".git"):
+        s = s[:-4]
+    return s if re.fullmatch(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)+", s) else ""
+
+
 def gitlab_create_issue(title, description="", labels=None, project_slug=None):
     """Skapa ett Work Item / Issue via GitLab REST API v4. Returnerar (ok, url_eller_fel)."""
     token = setting_str("gitlab_token")
     if not token:
         return False, "Ingen GitLab-token angiven (⚙ Inställningar)"
 
-    slug = (project_slug or "").strip()
+    slug = _normalize_gl_slug(project_slug) if (project_slug or "").strip() else ""
+    if (project_slug or "").strip() and not slug:
+        return False, "Ogiltigt GitLab-projekt (eller en annan värd än den konfigurerade)"
     if not slug:
         info = git_remote_info()
         if not info or not info.get("slug"):
@@ -418,8 +441,9 @@ def gitlab_list_issues(project_slug=None, state="opened", max_items=200):
     token = (setting_str("gitlab_token") or os.environ.get("GITLAB_TOKEN") or "").strip()
     if not token:
         return []
-    slug = (project_slug or "").strip()
-    if not slug:
+    if (project_slug or "").strip():
+        slug = _normalize_gl_slug(project_slug)     # tom = ogiltig/främmande värd → inget anrop
+    else:
         info = git_remote_info()
         slug = info.get("slug") if info else ""
     if not slug:
@@ -460,8 +484,9 @@ def gitlab_comment_issue(issue_iid, note, project_slug=None):
     token = (setting_str("gitlab_token") or os.environ.get("GITLAB_TOKEN") or "").strip()
     if not token or not note:
         return False, "Ingen token eller anteckning"
-    slug = (project_slug or "").strip()
-    if not slug:
+    if (project_slug or "").strip():
+        slug = _normalize_gl_slug(project_slug)     # tom = ogiltig/främmande värd → inget anrop
+    else:
         info = git_remote_info()
         slug = info.get("slug") if info else ""
     if not slug:
@@ -492,8 +517,9 @@ def gitlab_close_issue(issue_iid, project_slug=None):
     token = (setting_str("gitlab_token") or os.environ.get("GITLAB_TOKEN") or "").strip()
     if not token:
         return False, "Ingen GitLab-token"
-    slug = (project_slug or "").strip()
-    if not slug:
+    if (project_slug or "").strip():
+        slug = _normalize_gl_slug(project_slug)     # tom = ogiltig/främmande värd → inget anrop
+    else:
         info = git_remote_info()
         slug = info.get("slug") if info else ""
     if not slug:

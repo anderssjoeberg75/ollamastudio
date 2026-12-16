@@ -116,7 +116,7 @@ class AgentRun:
         if self.headless:
             # I bakgrundskörningar finns ingen webbläsare som kan svara – kolla policy direkt
             allowed = bool(self.policy.get(kind, False))
-            _log.info("headless ask %s %s -> %s", kind, key, allowed)
+            _log.info("headless ask %s %r -> %s", kind, key, allowed)   # %r: nyckeln kan komma från modellen
             if not allowed:
                 self.denied += 1
             return allowed

@@ -56,10 +56,13 @@ harness.
 - **My Models**: lists installed models with size, parameters, quantization and date, and removes them with one
   click. The model currently loaded in memory is marked **● Running**, with GPU or CPU placement, VRAM use and
   expiry time.
-- **Discover / Install**: one search box covers the [Ollama library](https://ollama.com/library) and
+- **Discover / Install**: lists **every model in the [Ollama library](https://ollama.com/library)** – read live and
+  cached for 6 hours, with the built-in list as an offline fallback – with all size variants, capabilities (tools,
+  vision, thinking, embedding), cloud flag and pull count. The same search box also covers
   [Hugging Face](https://huggingface.co) GGUF models. Downloads stream live with a progress bar and can be cancelled.
-- **Hardware filter**: every model is tagged *fits your GPU*, *runs partly on CPU* or *too large*. Models that
-  cannot run can be hidden.
+- **Hardware filter**: each size variant is rated for your machine. With **Show only models that run optimally on
+  this computer** ticked, only models with at least one variant that runs fully on your GPU (or comfortably in RAM
+  without a GPU) are shown, and **↓ Install** picks the largest such variant.
 - **Multi-GPU**: run one Ollama instance per GPU and choose the GPU per chat. A VRAM warning appears before you send.
 
 **Chat**
@@ -176,7 +179,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `LLAMA_URL` | *(empty)* | A llama.cpp `llama-server` endpoint. If `OLLAMA_URL` is not set, it is used as the default backend. |
 | `OLLAMA_STUDIO_BACKEND_TYPE` | `auto` | Backend type detection: `auto`, or force a specific type. |
 | `OLLAMA_STUDIO_BACKENDS` | *(empty)* | Several instances in the format `label,url,gpu ; label,url,gpu`. See [multi-GPU](#choosing-the-gpu-per-model-one-instance-per-gpu). |
-| `OMNIROUTE_URL` | `http://localhost:20128/v1` | OpenAI-compatible router used by the harness and the fixer (`auto/best-coding`, `auto/best-reasoning`). If it is unreachable, the local backend is used. |
+| `OMNIROUTE_URL` | `http://localhost:20128/v1` | OpenAI-compatible router used by the harness and the fixer (`auto/best-coding`, `auto/best-reasoning`) when OmniRoute is enabled under ⚙ Settings (URL and API key from there). If it is unreachable, the local backend is used. |
 | `AGY_PATH` | *(PATH)* | Path to the `agy` CLI for the Antigravity bridge (Gemini or Claude through your subscription). |
 | `OLLAMA_STUDIO_KEEP_ALIVE` | `30m` | How long models stay loaded between messages. `-1` keeps them until restart; empty uses Ollama's default. |
 | `OLLAMA_FLASH_ATTENTION`, `OLLAMA_KV_CACHE_TYPE` | — | Set on the **Ollama service**, not on this app. See [tuned instance](#extra-instance-with-kv-cache-quantization). |
@@ -204,7 +207,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_REPOS_DIR` | `~/ollama-studio-repos` | Where fetched repositories are cloned (`owner__name`). |
 | `OLLAMA_STUDIO_CODE_PERMISSION` | `ask` | `ask`, `auto_edit` or `full`. See [permission levels](#permission-levels). |
 | `OLLAMA_STUDIO_CODE_RUN` | `0` | Master switch for running commands. When it is off, Codex runs nothing, whatever the permission level. |
-| `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Commands that run without asking. Extra arguments are allowed only if they are known-safe flags for that tool or paths inside the workspace; anything else asks first. End an entry with ` *` (e.g. `pytest *`) to allow any arguments. |
+| `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Commands that run without asking. Extra arguments are allowed only if they are known-safe flags for that tool or positional arguments that tool accepts (existing paths in the workspace for pytest/flake8/ruff, `ruff check`, `unittest discover` or workspace modules, `./` packages for `go test`, test names for `cargo test`); `make`, `npm` and other tools get no extra arguments, and `@argfiles` are refused. Anything else asks first. End an entry with ` *` (e.g. `pytest *`) to allow any arguments. |
 | `OLLAMA_STUDIO_CODE_RUN_TIMEOUT` | `120` | Seconds per command (1–600). |
 | `OLLAMA_STUDIO_CODE_STEPS` | `0` | Tool steps per run. `0` means unlimited; loop detection and **■ Stop** still apply. |
 | `OLLAMA_STUDIO_CODE_CTX` | `8192` | `num_ctx` for Codex. Without it, Ollama often uses 2048 and the agent loses its instructions. |
@@ -253,15 +256,24 @@ The web app can delete models, write files, run commands, train models and start
   SSRF to private networks.
 - Every state-changing request must come from the app's own origin: scheme, host **and port** are compared, and
   `Sec-Fetch-Site` must be `same-origin` (CSRF protection).
-- Codex can never leave its workspace. Commands also need `OLLAMA_STUDIO_CODE_RUN=1`, and you can isolate them
-  in the Docker sandbox.
+- Codex can never leave its workspace, and never reads or writes the settings database or the generated access
+  token, even through a symlink. Commands also need `OLLAMA_STUDIO_CODE_RUN=1`, and you can isolate them in the
+  Docker sandbox. A timeout kills the command's whole process tree.
 - Search, repository analysis and the harness never follow symlinks out of the tree and never open FIFOs or device
   files.
 - Git runs hardened against repositories you fetched: no hooks, no `fsmonitor`, no external diff or pager, no
+  repository-configured filter/diff/merge drivers, no gpg signing, credential helper or custom SSH command, no
   `ext::` transport, no system config, and no parent repository above the workspace. Branch names that look like
-  options are rejected, and an existing clone with a different `origin` is never reused.
+  options are rejected, and an existing clone with a different `origin` is never reused. A `.git` that sandboxed
+  code creates in a workspace without one is removed. Writes into `.git/` are refused in both server and
+  local-folder mode, and Undo goes through the same check.
 - The UI passes every value to inline handlers as escaped JSON, and the pop-out preview runs in a sandboxed
-  iframe without access to the app's storage.
+  iframe without access to the app's storage. Fonts and icons are served locally from `studio/web/assets/vendor`
+  (Phosphor – MIT; Geist and JetBrains Mono – SIL OFL); no stylesheets are loaded from third parties.
+- Saved secrets stay bound to their host: changing the GitLab, Mem0, security-target or OmniRoute URL – or the
+  SMTP host, port or TLS setting – clears the stored token/password unless you enter a new one. STARTTLS
+  verifies the mail server's certificate.
+- The access log escapes control characters.
 - The systemd unit runs as an unprivileged `ollama-studio` user with `NoNewPrivileges`, `PrivateTmp` and
   `ProtectSystem=full`.
 
@@ -307,9 +319,10 @@ Prefer llama.cpp? Point `LLAMA_URL` at a running `llama-server`. See
 
 ### Install, remove, inspect
 
-1. **Discover / Install**: search for a name such as `qwen` or `llama`, then click **↓ Install** on a result. You
+1. **Discover / Install**: browse the whole Ollama library or search for a name such as `qwen` or `llama`. Click
+   **↓ Install** (best variant for your hardware) or one of the size chips (`↓ 8b · ~5 GB`) to pick a variant. You
    can also type an exact name (`qwen2.5:7b`, `hf.co/owner/repo:Q4_K_M` or a Hugging Face URL) and click
-   **↓ Download**.
+   **↓ Download**. **refresh** under the filter re-reads the library.
 2. **My Models**: **✕ Uninstall** deletes a model's files. The loaded model shows **● Running**. The list refreshes
    every 5 seconds.
 3. **↻ Update** in the top right pulls the latest code and restarts if needed, then refreshes the view. Use it
@@ -317,14 +330,17 @@ Prefer llama.cpp? Point `LLAMA_URL` at a running `llama-server`. See
 
 ### Hardware filter
 
-| Tag | Meaning |
-| --- | --- |
-| ≈ fits your GPU | Fits in VRAM. This is the fastest option. |
-| ≈ runs partly on CPU | Part of the model spills into RAM. It works, but slower. |
-| ⚠ too large | Fits in neither VRAM nor RAM. These models are hidden when the filter is on. |
+| Rating | Meaning | Shown with the filter on? |
+| --- | --- | --- |
+| ≈ runs fully on your GPU | The variant fits in VRAM. Fastest. | Yes |
+| ≈ fits in RAM (no GPU) | No GPU, but the variant fits in 75 % of RAM. | Yes |
+| ≈ runs partially on CPU | Only fits if part of it runs on the CPU. Works, but slowly. | No |
+| ⚠ too large | Fits in neither VRAM nor RAM. | No |
 
-The limit is **VRAM + 85 % of RAM**. Sizes come from the catalog, the library tags or the model name, and are
-estimated for `Q4_K_M`. A model of unknown size is always shown.
+A model is shown when at least one of its variants runs optimally; only those variants are listed on its card.
+Sizes are estimated from the parameter count for the default 4-bit quantization (about 0.62 GB per billion
+parameters, plus 15 % for context); MoE (`8x7b`) and "effective" sizes (`e2b`) are adjusted. Cloud-only models
+never run locally and are hidden by the filter. A model whose size the library does not list is always shown.
 
 ### Choosing the GPU per model (one instance per GPU)
 
@@ -458,10 +474,13 @@ The **Vuln Harness** view runs a code audit inspired by Cloudflare's and AWS's s
 | 5. **VVS validation** | The validator model (`auto/best-reasoning`) scores each candidate: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. A **7-question gate** (reading the validator's scores) and a **Never-Submit** filter (matched on title and CWE; never applied to CWE-79/89/78/22/918) drop non-exploitable findings. |
 | 5a. **Exploit chains** | Confirmed findings are classified by CWE id (word-boundary text only as fallback) and combined into at most one chain per source finding and rule, e.g. open redirect → OAuth token theft. The chain's CVSS score is computed from its own vector. Findings that are only reportable as part of a chain (open redirect, missing headers) are rejected if no chain used them. |
 | 5b. **External pentest** | If explicitly authorized, runs installed `nmap`, `nuclei` and `nikto` against the project's configured production server. Targets must be on the operator-configured allowlist; `safe` mode excludes intrusive templates and scripts. |
-| 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON. Opening GitHub issues and e-mailing the report are **opt-in** per run. External pentest findings are never published as issues, and duplicates are skipped. |
+| 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON to `harness-artifacts/<project>-<hash>/` next to the settings database – never inside the audited repository. Opening GitHub issues and e-mailing the report are **opt-in** per run. External pentest findings are never published as issues, and duplicates are skipped. |
 
 **Profiles**: *Quick* covers 8 units, *Standard* 18, and *Deep* 35 including general logic files, with larger skill
-budgets. The target can be the active workspace or any GitHub or GitLab repository, which is cloned automatically.
+budgets. The target can be the active workspace or any GitHub or GitLab repository the saved tokens can reach –
+**private repositories included** (🔒 in the picker). The repository is cloned with the token for its own
+provider; if a private repository cannot be cloned, the log explains which token permission is missing
+(GitHub: `repo` scope or fine-grained *Contents: read*; GitLab: `read_repository`).
 The live card shows the stage, counters, applied skills and the log. Tokens are added to the "Saved vs Anthropic"
 counter.
 
@@ -528,7 +547,7 @@ CWE Top 25, CIS Docker and Kubernetes, SLSA, NIST and more.
   kept; report templates, tool listings and reference lists are dropped.
 - **Grounded output**: findings carry `framework_refs` such as `OWASP-ASVS V5.3.4`. The validator checks them and
   also receives the `scanner-tuning` false-positive playbook.
-- **Normalized export**: `.vulnerability-harness/securityskills/<skill>.json` validates against the upstream
+- **Normalized export**: `harness-artifacts/<project>-<hash>/securityskills/<skill>.json` validates against the upstream
   `finding.schema.json`. Each finding carries evidence, remediation, confidence, blast radius and a test strategy.
 - **Forcing skills (API)**: `POST /api/harness/start` with `skills: [...]` forces up to 6 named skills onto every
   file instead of the relevance rotation, e.g. `pci-dss-review` or `hipaa-review` for a compliance-focused run. The
@@ -613,13 +632,21 @@ Gitleaks is available from its release page or your package manager.
      Semgrep, Gitleaks and a harness VDH/VVS pass on the patched code.
   4. Comments with the test evidence and keeps the issue open for human review. Tests that could not run are
      reported as *NOT RUN*, never as passed. The fixer never writes inside `.git/` or `.github/`.
-- **Audit Schedule** (GitHub view): recurring security or simplification ("ponytail") reviews of chosen
-  repositories. They run in the background in read-only mode, and every finding becomes an issue labelled
-  `ollama-studio`.
+- **Schedule Audits & Vulnerability Scans** (GitHub view → ⏰): recurring jobs for **one repository, a selection of
+  repositories, or every repository** your GitHub and/or GitLab token can reach (private ones included; "all" is
+  re-read at every run, so new repositories are picked up). Each schedule can run:
+  - 🛡 **Security review** and ✂ **Ponytail review** (code review) – findings become issues labelled `ollama-studio`;
+  - 🔍 **Vulnerability scan** – the full Vulnerability Harness with a chosen profile (Quick/Standard/Deep); opening
+    issues for confirmed vulnerabilities is opt-in;
+  - 🛠 **Auto-fix** (see below).
+
+  Repositories are audited one at a time, a failing repository does not stop the rest, and the status line shows
+  how many repositories succeeded and how many vulnerabilities were confirmed. Production-server testing uses each
+  repository's own saved target.
 - **Auto-resolve** (optional per schedule): only picks up issues labelled `ollama-studio` that were opened by the
-  token's own account. Each fix goes on its own `ollama-studio/fix-<issue>-<time>` branch, the test suite must pass
-  before anything is pushed, and a pull/merge request is opened instead of closing the issue. A dirty working tree
-  is never touched.
+  token's own account. The work happens in a temporary `git worktree`, so your checkout and uncommitted changes are
+  never touched. Each fix goes on its own `ollama-studio/fix-<issue>-<time>` branch, the test suite must pass
+  before anything is pushed, and a pull/merge request is opened instead of closing the issue.
 
 ---
 
@@ -767,7 +794,8 @@ so the browser loads no external files except icon fonts. The server proxies cal
 | Status / models / running model | `GET /api/version`, `/api/tags`, `/api/ps` |
 | Install / delete | `POST /api/pull` (streamed), `DELETE /api/delete` |
 | Chat | `POST /api/chat` (Ollama) or `/v1/chat/completions` (llama-server, OmniRoute) |
-| Model search | `ollama.com/search` (parsed HTML) + Hugging Face API, with `catalog.py` as fallback |
+| Model list | `ollama.com/library` (parsed HTML, cached 6 h) via `GET /api/library`, with `catalog.py` as fallback |
+| Model search | the cached library + `ollama.com/search` + Hugging Face API |
 | Unload / VRAM | `keep_alive: 0` on the instance that holds the model |
 | GPU telemetry | `nvidia-smi`, `/proc`, llama-server metrics |
 

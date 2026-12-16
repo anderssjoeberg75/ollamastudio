@@ -6,7 +6,35 @@ from unittest.mock import patch
 
 from studio.harness import skills as S
 from studio.harness.engine import VulnerabilityHarnessRunner
+from studio.harness.artifacts import artifact_dir
 
+
+
+def _artifacts_to_tmp():
+    """Harness-artefakter hamnar bredvid databasen – peka den till en tempkatalog (Issue #185)."""
+    import shutil as _sh
+    import tempfile as _tf
+    import studio.config as _cfg
+    tmp = _tf.mkdtemp()
+    orig = _cfg.DB_PATH
+    _cfg.DB_PATH = os.path.join(tmp, "test.db")
+
+    def restore():
+        _cfg.DB_PATH = orig
+        _sh.rmtree(tmp, ignore_errors=True)
+    return restore
+
+
+_RESTORE = None
+
+
+def setUpModule():
+    global _RESTORE
+    _RESTORE = _artifacts_to_tmp()
+
+
+def tearDownModule():
+    _RESTORE()
 
 class TestSecuritySkillsCatalog(unittest.TestCase):
 
@@ -387,9 +415,9 @@ class TestEngineIntegration(unittest.TestCase):
             runner.skills_used = {"secure-code-review": 2}
             runner.confirmed = [TestNormalizedExport()._cand()]
             runner._save_artifacts(d)
-            out = os.path.join(d, ".vulnerability-harness", "securityskills", "secure-code-review.json")
+            out = os.path.join(artifact_dir(d), "securityskills", "secure-code-review.json")
             self.assertTrue(os.path.exists(out))
-            with open(os.path.join(d, ".vulnerability-harness", "REPORT.md")) as fh:
+            with open(os.path.join(artifact_dir(d), "REPORT.md")) as fh:
                 report = fh.read()
             self.assertIn("Security Skills Applied", report)
             self.assertIn("OWASP-ASVS V5.3.4", report)
