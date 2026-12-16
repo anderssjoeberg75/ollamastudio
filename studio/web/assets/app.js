@@ -5741,48 +5741,33 @@ async function populateHarnessProjects() {
   if (!sel) return;
   const currentVal = sel.value;
   sel.innerHTML = '<option value="current">Active Workspace (Current Directory)</option>';
-
+  // /api/harness/repos listar publika OCH privata repon från båda leverantörerna,
+  // oberoende av om Codex är på. Värdet är alltid sökvägen (slug), aldrig visningsnamnet.
+  let data = {};
   try {
-    const r = await api('/api/github/repos', {headers: headers(false)});
-    if (r.ok) {
-      const data = await r.json();
-      const repos = data.repos || [];
-      if (repos.length > 0) {
-        const grp = document.createElement('optgroup');
-        grp.label = 'GitHub Repositories';
-        repos.forEach(repo => {
-          const opt = document.createElement('option');
-          const slug = repo.slug || repo.full_name || repo.name;
-          opt.value = slug;
-          opt.textContent = slug;
-          grp.appendChild(opt);
-        });
-        sel.appendChild(grp);
-      }
-    }
+    const r = await api('/api/harness/repos', {headers: headers(false)});
+    if (r.ok) data = await r.json();
   } catch(e) {}
-
-  // Also check GitLab if available
-  try {
-    const r2 = await api('/api/gitlab/repos', {headers: headers(false)});
-    if (r2.ok) {
-      const data2 = await r2.json();
-      const repos2 = data2.repos || [];
-      if (repos2.length > 0) {
-        const grp2 = document.createElement('optgroup');
-        grp2.label = 'GitLab Repositories';
-        repos2.forEach(repo => {
-          const opt = document.createElement('option');
-          const slug = repo.path_with_namespace || repo.full_name || repo.name;
-          opt.value = slug;
-          opt.textContent = slug;
-          grp2.appendChild(opt);
-        });
-        sel.appendChild(grp2);
-      }
-    }
-  } catch(e) {}
-
+  const notes = [];
+  for (const [provider, label] of [['github', 'GitHub'], ['gitlab', 'GitLab']]) {
+    const block = data[provider] || {};
+    const repos = block.repos || [];
+    if (block.error && !/token/i.test(block.error)) notes.push(label + ': ' + block.error);
+    if (!repos.length) continue;
+    const grp = document.createElement('optgroup');
+    const priv = repos.filter(x => x.private).length;
+    grp.label = label + ' (' + repos.length + (priv ? ', ' + priv + ' private' : '') + ')';
+    repos.forEach(repo => {
+      const opt = document.createElement('option');
+      opt.value = repo.slug;
+      opt.dataset.provider = provider;
+      opt.textContent = (repo.private ? '🔒 ' : '') + repo.slug;
+      grp.appendChild(opt);
+    });
+    sel.appendChild(grp);
+  }
+  const hint = document.getElementById('harnessRepoHint');
+  if (hint) hint.textContent = notes.join(' · ');
   if (currentVal) sel.value = currentVal;
 }
 
@@ -5944,6 +5929,7 @@ async function startHarnessRun() {
       headers: headers(true),
       body: JSON.stringify({
         project: project === 'current' ? (cfg.code_ws_path || 'workspace') : project,
+        provider: (projSel && projSel.selectedOptions[0] && projSel.selectedOptions[0].dataset.provider) || 'github',
         profile: profile,
         create_issues: createIssues,
         send_email: sendEmail,

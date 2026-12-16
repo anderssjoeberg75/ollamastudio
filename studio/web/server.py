@@ -251,6 +251,20 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 issues = github_list_issues(project_slug=slug, state=state)
                 return self._send_json({"issues": issues, "repo": slug})
 
+            if path == "/api/harness/repos":
+                # Alla repon tokenerna når – publika och privata – oberoende av om Codex är på.
+                out = {}
+                for key, fn in (("github", github_list_repos), ("gitlab", gitlab_list_repos)):
+                    try:
+                        items, err = fn()
+                    except Exception as e:
+                        items, err = [], str(e)
+                    out[key] = {"repos": [{"slug": r.get("slug"), "name": r.get("name") or r.get("slug"),
+                                           "private": bool(r.get("private"))}
+                                          for r in items or [] if r.get("slug")],
+                                "error": err}
+                return self._send_json(out)
+
             if path in ("/api/github/repos", "/api/gitlab/repos"):
                 if not code_toggle_on():
                     return self._send_json({"repos": [], "error": "Codex är av"}, 400)
@@ -584,6 +598,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
             pentest_allow_any = data.get("pentest_allow_any", False)
             pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
+            provider = _s(data, "provider").lower() or "github"
+            from studio.harness.engine import HARNESS_PROVIDERS
+            if provider not in HARNESS_PROVIDERS:
+                return self._send_json({"error": "okänd leverantör: %s" % provider}, 400)
             from studio.harness import start_vulnerability_harness
             run_id = start_vulnerability_harness(
                 project=proj or "local-workspace",
@@ -599,7 +617,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 pentest_targets=pentest_targets or None,
                 pentest_mode=pentest_mode or None,
                 pentest_only=pentest_only,
-                pentest_allow_any=pentest_allow_any
+                pentest_allow_any=pentest_allow_any,
+                provider=provider
             )
             return self._send_json({"ok": True, "run_id": run_id})
 
