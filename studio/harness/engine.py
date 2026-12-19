@@ -73,7 +73,7 @@ def _pick_ollama_model(base, requested_model=None):
     return setting_str("default_model", "") or "gemma4:12b"
 
 
-def _llm_chat(prompt, system_prompt="You are a professional security researcher.", model=None, timeout=180, json_mode=True):
+def _llm_chat(prompt, system_prompt="You are a professional security researcher.", model=None, timeout=180, json_mode=False):
     """Anropar LLM via OmniRoute (i första hand) eller lokal llama-server.
     Returnerar (content, total_tokens).
     """
@@ -137,7 +137,7 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 "model": _pick_ollama_model(base, model),
                 "prompt": f"{system_prompt}\n\nTask:\n{prompt}",
                 "stream": False,
-                "options": {"temperature": 0.1, "num_ctx": 16384},
+                "options": {"temperature": 0.1, "num_ctx": 8192},
             }
             if json_mode:
                 payload["format"] = "json"
@@ -321,6 +321,20 @@ def _should_include_mutation_ladder(attack_class):
     low = str(attack_class or "").lower()
     skip = ("secret", "config", "dependency", "supply-chain", "container", "host", "pipeline", "iac", "smart contract")
     return not any(k in low for k in skip)
+
+
+def _normalize_vdh_items(parsed):
+    """Normalisera VDH-svar: acceptera både JSON-listor och wrapper-objekt ({findings: [...]})."""
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        for key in ("vulnerabilities", "findings", "results", "candidates", "issues", "items"):
+            val = parsed.get(key)
+            if isinstance(val, list):
+                return val
+        if parsed.get("title") and parsed.get("problem"):
+            return [parsed]
+    return []
 
 
 # Jägar-agenternas roller. Varje fil granskas av flera agenter med olika fokus samtidigt;
@@ -953,7 +967,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._add_tokens(tok)
             parsed = self._extract_json(resp)
             found = []
-            for item in parsed if isinstance(parsed, list) else []:
+            for item in _normalize_vdh_items(parsed):
                 if not (isinstance(item, dict) and item.get("title") and item.get("problem")):
                     continue
                 item["file"] = u["path"]

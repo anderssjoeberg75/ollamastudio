@@ -39,8 +39,16 @@ class HarnessOptimizationTests(unittest.TestCase):
         payload = captured["payload"]
         self.assertEqual(payload.get("format"), "json")
         opts = payload.get("options") or {}
-        self.assertGreaterEqual(opts.get("num_ctx", 0), 16384)
+        self.assertEqual(opts.get("num_ctx"), 8192)
         self.assertAlmostEqual(opts.get("temperature", 1.0), 0.1)
+
+    def test_normalize_vdh_items_unwraps_object_wrappers(self):
+        one = {"title": "SQLi", "problem": "Unsanitized input"}
+        self.assertEqual(engine._normalize_vdh_items([one]), [one])
+        self.assertEqual(engine._normalize_vdh_items({"vulnerabilities": [one]}), [one])
+        self.assertEqual(engine._normalize_vdh_items({"findings": [one]}), [one])
+        self.assertEqual(engine._normalize_vdh_items(one), [one])
+        self.assertEqual(engine._normalize_vdh_items({}), [])
 
     def test_read_numbered_window_centers_on_deep_line(self):
         with tempfile.TemporaryDirectory() as tmp:
