@@ -70,9 +70,3 @@ class HarnessTargetBoundaryTests(unittest.TestCase):
     def test_direct_runner_rejects_outside_target(self):
         with self.assertRaises(ValueError):
             VulnerabilityHarnessRunner("test", "local", target_dir=self.outside)
-
-    def test_pentest_report_directory_does_not_use_workspace(self):
-        runner = VulnerabilityHarnessRunner("test", "local", pentest_only=True)
-        report_dir = runner._pentest_workspace()
-        self.addCleanup(__import__("shutil").rmtree, report_dir, ignore_errors=True)
-        self.assertNotEqual(os.path.realpath(report_dir), os.path.realpath(self.workspace))

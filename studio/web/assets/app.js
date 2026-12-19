@@ -6016,28 +6016,6 @@ async function startHarnessRun() {
   // Always apply all skills automatically without manual picking
   const extraSkills = [];
 
-  const ptTargets = document.getElementById('harnessPentestTargets');
-  const ptMode = document.getElementById('harnessPentestMode');
-  const ptAuth = document.getElementById('harnessPentestAuthorized');
-  const ptOnly = document.getElementById('harnessPentestOnly');
-  const ptAny = document.getElementById('harnessPentestAllowAny');
-  const ptBy = document.getElementById('harnessPentestAuthorizedBy');
-  const pentestAuthorized = ptAuth ? ptAuth.checked : false;
-  const pentestTargets = ptTargets ? ptTargets.value.trim() : '';
-  const pentestMode = ptMode ? ptMode.value : 'safe';
-  const pentestOnly = ptOnly ? ptOnly.checked : false;
-  const pentestAllowAny = ptAny ? ptAny.checked : false;
-  const pentestAuthorizedBy = ptBy ? ptBy.value.trim() : '';
-
-  if ((pentestOnly || pentestTargets) && !pentestAuthorized) {
-    toast('Pentest requires the authorization checkbox.', 'error');
-    return;
-  }
-  if (pentestAuthorized && !pentestAuthorizedBy) {
-    toast('Fill in "Authorized by" before starting a pentest.', 'error');
-    return;
-  }
-
   if (startBtn) {
     startBtn.disabled = true;
     startBtn.innerHTML = '<i class="ph ph-spinner ph-spin"></i> <span>Starting...</span>';
@@ -6057,13 +6035,7 @@ async function startHarnessRun() {
         min_confidence: parseFloat(document.getElementById('harnessMinConfidence')?.value || '60') / 100,
         timeout: parseInt(document.getElementById('harnessTimeout')?.value || '180', 10),
         strict_gate: !!document.getElementById('harnessStrictGate')?.checked,
-        skills: extraSkills,
-        pentest_authorized: pentestAuthorized,
-        pentest_authorized_by: pentestAuthorizedBy,
-        pentest_targets: pentestTargets,
-        pentest_mode: pentestMode,
-        pentest_only: pentestOnly,
-        pentest_allow_any: pentestAllowAny
+        skills: extraSkills
       })
     });
     const res = await r.json();
@@ -6100,7 +6072,7 @@ function showHarnessLiveCard(runId) {
 }
 
 function updateStageIndicators(stage) {
-  const stages = ['stepRecon', 'stepLedger', 'stepVDH', 'stepVVS', 'stepPentest', 'stepReport'];
+  const stages = ['stepRecon', 'stepLedger', 'stepVDH', 'stepVVS', 'stepReport'];
   stages.forEach(s => {
     const el = document.getElementById(s);
     if (el) {
@@ -6114,7 +6086,6 @@ function updateStageIndicators(stage) {
   else if (stage === 'coverage_ledger') activeId = 'stepLedger';
   else if (stage === 'vdh_hunting') activeId = 'stepVDH';
   else if (stage === 'vvs_validation') activeId = 'stepVVS';
-  else if (stage === 'external_pentest') activeId = 'stepPentest';
   else if (stage === 'reporting' || stage === 'done') activeId = 'stepReport';
 
   if (activeId) {

@@ -55,8 +55,7 @@ class MalformedCandidateTests(unittest.TestCase):
                                       side_effect=ValueError("bad reference")))
             for name, value in (("_sync_db", None), ("_collect_source_files", []),
                                 ("_run_multiscanner_suite", []), ("_build_coverage_ledger", []),
-                                ("_execute_vdh_hunting", []), ("_execute_vvs_validation", ([], [])),
-                                ("_run_pentest_phase", None)):
+                                ("_execute_vdh_hunting", []), ("_execute_vvs_validation", ([], []))):
                 stack.enter_context(patch.object(runner, name, return_value=value))
             report = stack.enter_context(patch.object(runner, "_finalize_reporting"))
             runner.run()

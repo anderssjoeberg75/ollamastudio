@@ -400,9 +400,7 @@ _WORKSPACE_PROJECTS = ("", "current", "local", "local-workspace", "workspace")
 class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=False, email_to="",
-                 apply_all_skills=None, pentest_authorized=False, pentest_authorized_by="",
-                 pentest_targets=None, pentest_mode=None, pentest_only=False,
-                 pentest_allow_any=False, provider="github",
+                 apply_all_skills=None, provider="github",
                  min_confidence=0.60, strict_gate=False, llm_timeout=180):
         super().__init__(daemon=True)
         provider = (provider or "github").strip().lower()
@@ -417,12 +415,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.create_issues = create_issues
         self.send_email = send_email
         self.email_to = email_to
-        self.pentest_authorized = bool(pentest_authorized)
-        self.pentest_authorized_by = str(pentest_authorized_by or "").strip()
-        self.pentest_targets = pentest_targets
-        self.pentest_mode = str(pentest_mode or "").strip().lower() or None
-        self.pentest_only = bool(pentest_only)
-        self.pentest_allow_any = bool(pentest_allow_any)
         try:
             mc = float(min_confidence)
         except (TypeError, ValueError):
@@ -433,7 +425,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self.llm_timeout = max(30, min(600, int(llm_timeout)))
         except (TypeError, ValueError):
             self.llm_timeout = 180
-        self.pentest_summary = {"authorized": False, "reason": "not run"}
         self.log_lines = []
         self.status = "running"
         self.stage = "init"
@@ -493,7 +484,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
                     "skills_mode": "all" if self.apply_all_skills else ("selected" if self.use_skills else "off"),
                     "skills_available": self.skills_available,
                     "skills_unmatched": sorted(self.skill_rotation_pool or []),
-                    "pentest": getattr(self, "pentest_summary", {"authorized": False, "reason": "not run"}),
                     "duration_seconds": round(dur_sec, 2),
                     "duration_formatted": self._format_duration(dur_sec)
                 }
@@ -514,25 +504,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
             finally:
                 conn.close()
 
-    def _pentest_workspace(self):
-        """Use an isolated directory for pentest-only reports."""
-        if not hasattr(self, "_pentest_report_dir"):
-            self._pentest_report_dir = tempfile.mkdtemp(prefix="vulnerability-harness-")
-        return self._pentest_report_dir
-
     def run(self):
         self.start_time = time.time()
         self._log(f"Starting Cloudflare Vulnerability Harness for project {self.project} (Profile: {self.profile})...")
         try:
-            if self.pentest_only:
-                target_path = self._pentest_workspace()
-                self._log("Pentest-only mode: skipping code audit.")
-                self.stage = "external_pentest"
-                self.progress = 50
-                self._run_pentest_phase()
-                self._finalize_reporting(target_path)
-                return
-
             target_path = self.target_dir
             # Ett valt repo ("ägare/repo", "grupp/under/projekt" eller en URL) klonas – privata
             # repon via den sparade tokenen för GitHub eller GitLab.
@@ -550,8 +525,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
                     return
                 target_path = fetched_dir
                 self._log(f"Repository cloned/synced to server disk: {target_path}")
-            elif (not target_path and not os.path.isabs(proj) and proj.lower() not in _WORKSPACE_PROJECTS
-                  and not (self.pentest_authorized and self.pentest_targets)):
+            elif not target_path and not os.path.isabs(proj) and proj.lower() not in _WORKSPACE_PROJECTS:
                 # Ett uttryckligt valt projekt utan sökväg får aldrig tyst bli arbetsytan (Issue #198).
                 self.status = "error"
                 self._log(f"ERROR: '{proj}' is not a repository path (expected owner/repo).")
@@ -560,17 +534,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
             if not target_path:
                 from ..config import code_workspace_root
                 target_path = code_workspace_root()
-
-            if (not target_path or not os.path.exists(target_path)) and (
-                    self.pentest_authorized and self.pentest_targets):
-                # Ingen kod vald: kör den auktoriserade pentesten i stället för att felanmäla.
-                self._log("No code workspace available — running the authorized pentest only.")
-                target_path = self._pentest_workspace()
-                self.stage = "external_pentest"
-                self.progress = 50
-                self._run_pentest_phase()
-                self._finalize_reporting(target_path)
-                return
 
             if not target_path or not os.path.exists(target_path):
                 self.status = "error"
@@ -677,14 +640,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
             self._log(f"VVS completed: {len(self.confirmed)} confirmed vulnerabilities, {len(self.rejected)} false positives rejected.")
 
-            # ========================================================
-            # PHASE 5b: External Pentest (authorized servers only)
-            # ========================================================
-            self.stage = "external_pentest"
-            self.progress = 85
-            self._log("PHASE 5b: External pentest — running authorized network scans...")
-            self._run_pentest_phase()
-
             self._finalize_reporting(target_path)
         except Exception as e:
             self.status = "error"
@@ -724,56 +679,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.duration_seconds = max(0.0, time.time() - getattr(self, "start_time", time.time()))
         total_dur = self._format_duration(self.duration_seconds)
         self._log(f"Harness completed in {total_dur}! Confirmed findings: {len(self.confirmed)}, Rejected false positives: {len(self.rejected)}.")
-
-    def _run_pentest_phase(self):
-        """Kör extern pentest mot operatörens auktoriserade mål (om några finns)."""
-        from ..config import effective_project_target
-        from .pentest import PentestScopeError, resolve_pentest_targets, run_pentest
-
-        target_cfg = effective_project_target(self.project) or {}
-        configured = target_cfg.get("prod_server") or ""
-        configured_mode = str(target_cfg.get("sec_mode") or "safe").lower()
-
-        if not self.pentest_authorized or not (self.pentest_targets or configured):
-            reason = ("not authorized" if not self.pentest_authorized
-                      else "no target")
-            self.pentest_summary = {"authorized": False, "reason": reason}
-            self._log(f"External pentest: skipped ({reason}).")
-            return
-
-        mode = self.pentest_mode if self.pentest_mode in ("safe", "full") else configured_mode
-        if mode not in ("safe", "full"):
-            mode = "safe"
-
-        try:
-            targets = resolve_pentest_targets(
-                self.pentest_targets, configured,
-                self.pentest_authorized, self.pentest_authorized_by,
-                allow_any=self.pentest_allow_any)
-        except PentestScopeError as exc:
-            self.pentest_summary = {"authorized": False, "reason": str(exc)}
-            self._log(f"External pentest refused: {exc}")
-            return
-
-        hosts = [host for _, host in targets]
-        self._log(
-            f"External pentest authorized by {self.pentest_authorized_by}: "
-            f"mode={mode}, targets={', '.join(hosts)}.")
-        self.pentest_summary = {
-            "authorized": True,
-            "authorized_by": self.pentest_authorized_by,
-            "mode": mode,
-            "targets": hosts,
-            "allow_any": self.pentest_allow_any,
-            "findings": 0,
-        }
-
-        findings = run_pentest(targets, mode=mode, log=self._log)
-        for finding in findings:
-            finding["id"] = f"PENTEST-{len(self.confirmed) + 1}"
-            self.confirmed.append(finding)
-        self.pentest_summary["findings"] = len(findings)
-        self._log(f"External pentest completed: {len(findings)} finding(s).")
 
     def _collect_source_files(self, root_dir):
         exts = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".php", ".rb", ".cs", ".c", ".cpp", ".html", ".sh", ".json", ".sql"}
@@ -1344,16 +1249,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 if self.apply_all_skills and self.skill_rotation_pool:
                     lines.append("Skills with no matching code in the audited files: "
                                  + ", ".join(f"`{n}`" for n in sorted(self.skill_rotation_pool)) + "\n")
-            pentest = getattr(self, "pentest_summary", None) or {}
-            if pentest.get("authorized"):
-                lines.append("## External Pentest Scope")
-                lines.append(f"- **Authorized by**: {pentest.get('authorized_by')}")
-                lines.append(f"- **Mode**: `{pentest.get('mode')}`")
-                if pentest.get("allow_any"):
-                    lines.append("- **Scope**: any target (explicit test mode, allowlist bypassed)")
-                lines.append("- **Targets**: " + ", ".join(
-                    f"`{t}`" for t in (pentest.get("targets") or [])))
-                lines.append(f"- **Findings**: {pentest.get('findings', 0)}\n")
             lines.append("## Confirmed Vulnerabilities (Action Required)")
             if not self.confirmed:
                 lines.append("*No confirmed high-confidence vulnerabilities found.*")
@@ -1610,10 +1505,6 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._log(f"Could not list existing issues, skipping issue creation: {e}")
             return
         for c in self.confirmed:
-            if c.get("pentest"):
-                # Fynd från extern skanning (portar, banners) beskriver produktionens
-                # attackyta och publiceras aldrig som issues – bara i rapporten.
-                continue
             title = c.get("title", "[SEC] Vulnerability")
             key = str(title).strip().lower()
             if key in seen:
@@ -1650,9 +1541,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
 def start_vulnerability_harness(project, profile="standard", target_dir=None, create_issues=False,
                                 use_skills=True, extra_skills=None, send_email=False, email_to="",
-                                pentest_authorized=False, pentest_authorized_by="",
-                                pentest_targets=None, pentest_mode=None, pentest_only=False,
-                                pentest_allow_any=False, provider="github", return_runner=False,
+                                provider="github", return_runner=False,
                                 min_confidence=0.60, strict_gate=False, llm_timeout=180):
     init_harness_db()
     run_id = "vh-" + uuid.uuid4().hex[:8]
@@ -1676,12 +1565,6 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
         use_skills=use_skills,
         extra_skills=extra_skills,
         apply_all_skills=apply_all,
-        pentest_authorized=pentest_authorized,
-        pentest_authorized_by=pentest_authorized_by,
-        pentest_targets=pentest_targets,
-        pentest_mode=pentest_mode,
-        pentest_only=pentest_only,
-        pentest_allow_any=pentest_allow_any,
         provider=provider,
         min_confidence=min_confidence,
         strict_gate=strict_gate,

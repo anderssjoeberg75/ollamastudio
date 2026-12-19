@@ -175,8 +175,6 @@ SETTINGS_SPEC = {
     "smtp_pass":            ("OLLAMA_STUDIO_SMTP_PASS", "", "str", True),
     "smtp_tls":             ("OLLAMA_STUDIO_SMTP_TLS", "0", "bool", False),
     "smtp_from":            ("OLLAMA_STUDIO_SMTP_FROM", "ollama-studio@localhost", "str", False),
-    # Pentest mot loopback och privata nät kräver ett uttryckligt val (Issue #129).
-    "pentest_allow_private": ("OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE", "0", "bool", False),
     # Hur många granskningsagenter som får arbeta samtidigt (harness och schemalagd kodgranskning).
     "agent_parallelism":    ("OLLAMA_STUDIO_AGENTS", "4", "str", False),
     # OmniRoute – AI-gateway med OpenAI-kompatibelt API (standardport 20128)

@@ -30,7 +30,7 @@ class NonStringJsonTests(unittest.TestCase):
         ("/api/agent", {"model": 5, "messages": [{"role": "user", "content": "x"}]}),
         ("/api/chat", {"model": {"a": 1}, "messages": [{"role": "user", "content": "x"}]}),
         ("/api/gpu/unload", {"backend": 7}),
-        ("/api/harness/start", {"pentest_mode": 3, "pentest_authorized_by": []}),
+        ("/api/harness/start", {"profile": 3, "provider": []}),
     ]
 
     def test_post_with_wrong_types_answers_json(self):

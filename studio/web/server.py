@@ -590,19 +590,6 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             use_skills = use_skills if isinstance(use_skills, bool) else str(use_skills).lower() not in ("0", "false", "no", "off")
             raw_skills = data.get("skills") or []
             extra_skills = [str(x).strip() for x in raw_skills if isinstance(x, str) and x.strip()] if isinstance(raw_skills, list) else []
-            raw_pentest_targets = data.get("pentest_targets")
-            if isinstance(raw_pentest_targets, list):
-                pentest_targets = [str(x).strip() for x in raw_pentest_targets if str(x).strip()]
-            else:
-                pentest_targets = str(raw_pentest_targets or "").strip()
-            pentest_authorized = data.get("pentest_authorized", False)
-            pentest_authorized = pentest_authorized if isinstance(pentest_authorized, bool) else str(pentest_authorized).lower() in ("1", "true", "yes", "on")
-            pentest_authorized_by = _s(data, "pentest_authorized_by")
-            pentest_mode = _s(data, "pentest_mode").lower()
-            pentest_only = data.get("pentest_only", False)
-            pentest_only = pentest_only if isinstance(pentest_only, bool) else str(pentest_only).lower() in ("1", "true", "yes", "on")
-            pentest_allow_any = data.get("pentest_allow_any", False)
-            pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
             provider = _s(data, "provider").lower() or "github"
             min_confidence = data.get("min_confidence", 0.60)
             strict_gate = data.get("strict_gate", False)
@@ -621,12 +608,6 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 email_to=email_to,
                 use_skills=use_skills,
                 extra_skills=extra_skills,
-                pentest_authorized=pentest_authorized,
-                pentest_authorized_by=pentest_authorized_by,
-                pentest_targets=pentest_targets or None,
-                pentest_mode=pentest_mode or None,
-                pentest_only=pentest_only,
-                pentest_allow_any=pentest_allow_any,
                 provider=provider,
                 min_confidence=min_confidence,
                 strict_gate=strict_gate,
