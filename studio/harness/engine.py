@@ -139,7 +139,7 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 "stream": False,
                 "options": {"temperature": 0.1, "num_ctx": 8192},
             }
-            if json_mode:
+            if json_mode or (model and "reasoning" in str(model).lower()):
                 payload["format"] = "json"
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})

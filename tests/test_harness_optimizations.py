@@ -33,7 +33,7 @@ class HarnessOptimizationTests(unittest.TestCase):
              patch.object(engine.backends, "select_optimal_backend", return_value="http://127.0.0.1:11434"), \
              patch("studio.llama_bridge.detect_backend_type", return_value="ollama"), \
              patch("urllib.request.urlopen", side_effect=fake_urlopen):
-            text, _ = engine._llm_chat("audit", json_mode=True)
+            text, _ = engine._llm_chat("audit", model="auto/best-reasoning")
 
         self.assertEqual(text, '{"ok": true}')
         payload = captured["payload"]
@@ -41,6 +41,29 @@ class HarnessOptimizationTests(unittest.TestCase):
         opts = payload.get("options") or {}
         self.assertEqual(opts.get("num_ctx"), 8192)
         self.assertAlmostEqual(opts.get("temperature", 1.0), 0.1)
+
+    def test_ollama_payload_omits_json_format_for_vdh_list_mode(self):
+        captured = {}
+
+        def fake_urlopen(req, timeout=60):
+            url = req.full_url
+            if url.endswith("/api/tags"):
+                return _resp({"models": [{"name": "qwen3-coder:30b"}]})
+            if url.endswith("/api/ps"):
+                return _resp({"models": []})
+            if url.endswith("/api/generate"):
+                captured["payload"] = json.loads(req.data.decode("utf-8"))
+                return _resp({"response": "[]", "eval_count": 2, "prompt_eval_count": 2})
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("studio.omniroute_bridge.omniroute_enabled", return_value=False), \
+             patch.object(engine.backends, "select_optimal_backend", return_value="http://127.0.0.1:11434"), \
+             patch("studio.llama_bridge.detect_backend_type", return_value="ollama"), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            text, _ = engine._llm_chat("hunt", model="auto/best-coding")
+
+        self.assertEqual(text, "[]")
+        self.assertNotIn("format", captured["payload"])
 
     def test_normalize_vdh_items_unwraps_object_wrappers(self):
         one = {"title": "SQLi", "problem": "Unsanitized input"}
