@@ -439,9 +439,9 @@ function estBytesFromSizeStr(s){
 }
 function maxGpuVramBytes(){
   const gpus = (lastSystem && lastSystem.gpus) || [];
-  let max = 0;
-  for(const g of gpus){ if(g.mem_total_mb) max = Math.max(max, g.mem_total_mb*1024*1024); }
-  return max;
+  let total = 0;
+  for(const g of gpus){ if(g.mem_total_mb) total += g.mem_total_mb*1024*1024; }
+  return total;
 }
 const BYTES_PER_B_PARAM = 0.62 * 1024*1024*1024;
 function paramsFromText(text){
@@ -6054,6 +6054,9 @@ async function startHarnessRun() {
         create_issues: createIssues,
         send_email: sendEmail,
         use_skills: useSkills,
+        min_confidence: parseFloat(document.getElementById('harnessMinConfidence')?.value || '60') / 100,
+        timeout: parseInt(document.getElementById('harnessTimeout')?.value || '180', 10),
+        strict_gate: !!document.getElementById('harnessStrictGate')?.checked,
         skills: extraSkills,
         pentest_authorized: pentestAuthorized,
         pentest_authorized_by: pentestAuthorizedBy,

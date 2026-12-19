@@ -605,6 +605,23 @@
                   <input type="checkbox" id="harnessSendEmail">
                   <span>Email the report to the report address under ⚙ Settings when the audit completes</span>
                 </label>
+                <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:4px">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg)">
+                    <span>Min confidence (%):</span>
+                    <input type="number" id="harnessMinConfidence" value="60" min="10" max="95" step="5" style="width:68px;padding:4px 6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px">
+                  </label>
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg)">
+                    <span>Timeout (s):</span>
+                    <input type="number" id="harnessTimeout" value="180" min="30" max="600" step="30" style="width:72px;padding:4px 6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px">
+                  </label>
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer">
+                    <input type="checkbox" id="harnessStrictGate">
+                    <span>Strict 7-question gate</span>
+                  </label>
+                </div>
+                <p style="margin:2px 0 0;color:var(--fg-muted);font-size:11.5px;line-height:1.4">
+                  <b>Min confidence (%):</b> 60% = balanserad standard (lägre ger fler fynd, högre bara mycket säkra). <b>Strict 7-question gate:</b> Hårdavvisar fynd i hjälpmoduler utan direkt publik route (Q1) eller utan färdig curl-PoC (Q7).
+                </p>
               </div>
               <button class="btn accent" id="harnessStartBtn" onclick="startHarnessRun()">
                 <i class="ph-bold ph-play"></i> <span>Start Vulnerability Harness</span>

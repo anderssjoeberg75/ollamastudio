@@ -604,6 +604,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             pentest_allow_any = data.get("pentest_allow_any", False)
             pentest_allow_any = pentest_allow_any if isinstance(pentest_allow_any, bool) else str(pentest_allow_any).lower() in ("1", "true", "yes", "on")
             provider = _s(data, "provider").lower() or "github"
+            min_confidence = data.get("min_confidence", 0.60)
+            strict_gate = data.get("strict_gate", False)
+            strict_gate = strict_gate if isinstance(strict_gate, bool) else str(strict_gate).lower() in ("1", "true", "yes", "on")
+            llm_timeout = data.get("timeout", data.get("llm_timeout", 180))
             from studio.harness.engine import HARNESS_PROVIDERS
             if provider not in HARNESS_PROVIDERS:
                 return self._send_json({"error": "okänd leverantör: %s" % provider}, 400)
@@ -623,7 +627,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 pentest_mode=pentest_mode or None,
                 pentest_only=pentest_only,
                 pentest_allow_any=pentest_allow_any,
-                provider=provider
+                provider=provider,
+                min_confidence=min_confidence,
+                strict_gate=strict_gate,
+                llm_timeout=llm_timeout
             )
             return self._send_json({"ok": True, "run_id": run_id})
 
