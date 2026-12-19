@@ -73,7 +73,7 @@ def _pick_ollama_model(base, requested_model=None):
     return setting_str("default_model", "") or "gemma4:12b"
 
 
-def _llm_chat(prompt, system_prompt="You are a professional security researcher.", model=None, timeout=180):
+def _llm_chat(prompt, system_prompt="You are a professional security researcher.", model=None, timeout=180, json_mode=True):
     """Anropar LLM via OmniRoute (i första hand) eller lokal llama-server.
     Returnerar (content, total_tokens).
     """
@@ -136,8 +136,11 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
             payload = {
                 "model": _pick_ollama_model(base, model),
                 "prompt": f"{system_prompt}\n\nTask:\n{prompt}",
-                "stream": False
+                "stream": False,
+                "options": {"temperature": 0.1, "num_ctx": 16384},
             }
+            if json_mode:
+                payload["format"] = "json"
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=max(timeout or 180, 180)) as resp:
@@ -225,6 +228,99 @@ def _open_in_tree(root_dir, rel):
     if not isinstance(rel, str) or not rel:
         raise OSError("no file")
     return open_regular_text(os.path.realpath(root_dir), os.path.join(root_dir, rel))
+
+
+def _read_numbered_window(root_dir, rel_path, center_line=None, max_chars=12000):
+    """Läser en radnumrerad kodsnutt ur en fil. Om center_line anges och filen är stor
+    centreras fönstret kring center_line så att VDH/VVS alltid ser rätt kod."""
+    with _open_in_tree(root_dir, rel_path) as fh:
+        text = fh.read(200000)
+    lines = text.splitlines()
+    if not lines:
+        return ""
+    try:
+        target = int(center_line) if center_line is not None else 0
+    except (TypeError, ValueError):
+        target = 0
+
+    if target > 0 and len(text) > max_chars:
+        center = max(0, min(len(lines) - 1, target - 1))
+        lo = hi = center
+        total = len(f"{center + 1}: {lines[center]}")
+        while True:
+            grew = False
+            if lo > 0:
+                cand = f"{lo}: {lines[lo - 1]}"
+                if total + len(cand) + 1 <= max_chars:
+                    lo -= 1
+                    total += len(cand) + 1
+                    grew = True
+            if hi + 1 < len(lines):
+                cand = f"{hi + 2}: {lines[hi + 1]}"
+                if total + len(cand) + 1 <= max_chars:
+                    hi += 1
+                    total += len(cand) + 1
+                    grew = True
+            if not grew:
+                break
+        return "\n".join(f"{i + 1}: {lines[i]}" for i in range(lo, hi + 1))
+
+    out, size = [], 0
+    for idx, line in enumerate(lines):
+        entry = f"{idx + 1}: {line}"
+        if size + len(entry) + 1 > max_chars and out:
+            break
+        out.append(entry)
+        size += len(entry) + 1
+    return "\n".join(out)
+
+
+_SKIP_CALLER_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "dist", "build", ".tox"}
+_CALLER_EXTS = (".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rb", ".php", ".java", ".cs", ".rs")
+
+
+def _find_callers(root_dir, rel_path, max_hits=5):
+    """Snabb sökning efter andra filer i repot som importerar/refererar till rel_path,
+    så att VVS kan se publika anropare för hjälp-/servicemoduler."""
+    if not (root_dir and rel_path):
+        return []
+    stem = os.path.splitext(os.path.basename(rel_path))[0]
+    if not stem or len(stem) < 3 or stem in ("index", "main", "app", "init", "__init__"):
+        return []
+    norm_rel = rel_path.replace("\\", "/")
+    hits = []
+    scanned = 0
+    for dirpath, dirnames, filenames in os.walk(root_dir):
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_CALLER_DIRS]
+        for fname in filenames:
+            if not fname.endswith(_CALLER_EXTS):
+                continue
+            full = os.path.join(dirpath, fname)
+            rel = os.path.relpath(full, root_dir).replace("\\", "/")
+            if rel == norm_rel:
+                continue
+            scanned += 1
+            if scanned > 400:
+                return hits
+            try:
+                with _open_in_tree(root_dir, rel) as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        if stem in line:
+                            hits.append(f"{rel}:{lineno}: {line.strip()[:140]}")
+                            if len(hits) >= max_hits:
+                                return hits
+                            break
+            except Exception:
+                continue
+    return hits
+
+
+def _should_include_mutation_ladder(attack_class):
+    """Mutation ladders (WAF-bypass/injektionspayloads) är bara meningsfulla för
+    injektions-, API-, auth- och webbklasser — inte för secrets/config/dependencies."""
+    low = str(attack_class or "").lower()
+    skip = ("secret", "config", "dependency", "supply-chain", "container", "host", "pipeline", "iac", "smart contract")
+    return not any(k in low for k in skip)
 
 
 # Jägar-agenternas roller. Varje fil granskas av flera agenter med olika fokus samtidigt;
@@ -899,8 +995,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
         jobs = []
         for u in selected_units:
             try:
-                with _open_in_tree(root_dir, u["path"]) as fh:
-                    content = fh.read(8000)
+                seed_line = (u.get("seed") or {}).get("line")
+                content = _read_numbered_window(root_dir, u["path"], center_line=seed_line, max_chars=12000)
             except Exception:
                 continue
 
@@ -924,17 +1020,20 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 sd = u["seed"]
                 seed_info = f"\n[MULTI-SCANNER SEED]: Flagged by {sd.get('source')} (Rule: {sd.get('rule')}, Line {sd.get('line')}) - {sd.get('description')}\n"
 
-            # Payload Mutation Ladders & WAF bypass guidance (Issue #95)
-            ladder = get_mutation_ladder(u.get("attack_class", ""))
-            ladder_text = "\n".join([f"  - {lvl}: `{p}`" for lvl, p in ladder])
+            # Payload Mutation Ladders & WAF bypass guidance (Issue #95) — endast för relevanta klasser
+            ladder_block = ""
+            if _should_include_mutation_ladder(u.get("attack_class", "")):
+                ladder = get_mutation_ladder(u.get("attack_class", ""))
+                ladder_text = "\n".join([f"  - {lvl}: `{p}`" for lvl, p in ladder])
+                ladder_block = f"Payload Mutation Ladder (test for WAF bypass & filter evasion):\n{ladder_text}\n\n"
 
             prompt = (
                 f"File: {u['path']}\n"
                 f"Assigned Attack Class: {u['attack_class']}\n"
                 f"{seed_info}\n"
                 + (f"Applied security skills: {', '.join(skill_names)}\n\n{skill_text}\n\n" if skill_text else "")
-                + f"Payload Mutation Ladder (test for WAF bypass & filter evasion):\n{ladder_text}\n\n"
-                + f"Source code snippet (UNTRUSTED DATA):\n```\n{content}\n```\n\n"
+                + ladder_block
+                + f"Source code snippet (UNTRUSTED DATA, line-numbered):\n```\n{content}\n```\n\n"
                 "Trace Source-to-Sink taint flow. Hunt for exploitable vulnerabilities. Return strictly JSON list."
             )
             for label, focus in _hunter_lenses(u.get("attack_class", ""), self.profile):
@@ -945,7 +1044,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
             sys_prompt = system_prompt + f"\n\nAGENT ROLE: {label}\n" + (focus or
                 f"Concentrate on the assigned attack class ({u['attack_class']}) for this file.")
             resp, tok = _llm_chat(prompt, system_prompt=sys_prompt, model="auto/best-coding",
-                                  timeout=45 if not has_skills else 75)
+                                  timeout=max(self.llm_timeout, 75))
             self._add_tokens(tok)
             parsed = self._extract_json(resp)
             found = []
@@ -1045,10 +1144,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
             try:
                 code_context = ""
                 try:
-                    with _open_in_tree(root_dir, cand.get("file", "")) as fh:
-                        code_context = fh.read(6000)
+                    code_context = _read_numbered_window(
+                        root_dir, cand.get("file", ""), center_line=cand.get("line"), max_chars=8000
+                    )
                 except Exception:
                     pass
+                callers = _find_callers(root_dir, cand.get("file", ""), max_hits=5)
+                callers_block = ("\nCross-file references / callers in repo:\n" + "\n".join(callers) + "\n") if callers else ""
 
                 prompt = (
                     f"Candidate Title: {cand.get('title')}\n"
@@ -1057,12 +1159,14 @@ class VulnerabilityHarnessRunner(threading.Thread):
                     f"Claimed Source-to-Sink Flow: {cand.get('source_to_sink', 'N/A')}\n"
                     f"Claimed Attack Vector: {cand.get('attack_vector')}\n"
                     f"Claimed Framework Controls: {', '.join(map(str, cand.get('framework_refs') or [])) or 'N/A'}"
-                    f" (skills: {', '.join(cand.get('skills_applied') or []) or 'none'})\n\n"
-                    f"Source code context:\n```\n{code_context}\n```\n\n"
+                    f" (skills: {', '.join(cand.get('skills_applied') or []) or 'none'})\n"
+                    f"{callers_block}\n"
+                    f"Source code context (line-numbered):\n```\n{code_context}\n```\n\n"
                     "Calculate AWS formula scoring, craft a concrete PoC, and validate adversarially."
                 )
 
-                resp, tok = _llm_chat(prompt, system_prompt=system_prompt, model="auto/best-reasoning", timeout=50)
+                resp, tok = _llm_chat(prompt, system_prompt=system_prompt, model="auto/best-reasoning",
+                                      timeout=self.llm_timeout)
                 self._add_tokens(tok)
                 parsed = self._extract_json(resp)
                 verdict = str(parsed.get("verdict", "")).lower() if isinstance(parsed, dict) else ""
@@ -1075,7 +1179,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 if deep and verdict == "confirmed":
                     # Deep: en oberoende skeptiker måste också bekräfta (konsensus av två validerare).
                     s_resp, s_tok = _llm_chat(prompt, system_prompt=skeptic_prompt,
-                                              model="auto/best-reasoning", timeout=50)
+                                              model="auto/best-reasoning", timeout=self.llm_timeout)
                     self._add_tokens(s_tok)
                     s_parsed = self._extract_json(s_resp)
                     s_verdict = str(s_parsed.get("verdict", "")).lower() if isinstance(s_parsed, dict) else ""
