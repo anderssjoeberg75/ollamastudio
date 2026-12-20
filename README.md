@@ -223,7 +223,6 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_GITLAB_BASE` | `main` | Base branch for merge requests. |
 | `OLLAMA_STUDIO_MCP` | `0` | Set to `1` to enable the MCP endpoint (`/mcp`). |
 | `OLLAMA_STUDIO_SEC_TARGET`, `OLLAMA_STUDIO_SEC_TOKEN`, `OLLAMA_STUDIO_SEC_MODE` | —, —, `safe` | Target and mode for authorized security testing. |
-| `OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE` | `0` | `1` lets the external pentest scan private (RFC 1918, loopback) addresses. Metadata and link-local addresses stay blocked. |
 
 **Harness reports & e-mail**
 
@@ -474,8 +473,7 @@ The **Vuln Harness** view runs a code audit inspired by Cloudflare's and AWS's s
 | 3–4. **VDH hunting** | A squad of hunter agents (`auto/best-coding`) works **in parallel**: each file is reviewed by its own attack-class agent plus complementary specialists – injection & taint, access control & authentication, secrets/crypto/configuration, and business logic & robustness (Quick: 1 agent per file, Standard: 2, Deep: 4). They trace source-to-sink taint flow, guided by SecuritySkills playbooks, and emit candidates with CWE, framework controls, PoC and fix. Findings several agents report are merged and show which agents found them. |
 | 5. **VVS validation** | Validator agents (`auto/best-reasoning`) check the candidates in parallel; in the Deep profile an independent **skeptic validator** must also confirm a finding. Each candidate is scored: confidence = 0.35·taint + 0.25·no-sanitization + 0.20·direct entry point + 0.20·exploitability. Only findings with ≥ 0.70 and a viable PoC are confirmed. **CVSS v3.1** scores are computed server-side and never trusted from the model. CWE IDs are normalized. A **7-question gate** (reading the validator's scores) and a **Never-Submit** filter (matched on title and CWE; never applied to CWE-79/89/78/22/918) drop non-exploitable findings. |
 | 5a. **Exploit chains** | Confirmed findings are classified by CWE id (word-boundary text only as fallback) and combined into at most one chain per source finding and rule, e.g. open redirect → OAuth token theft. The chain's CVSS score is computed from its own vector. Findings that are only reportable as part of a chain (open redirect, missing headers) are rejected if no chain used them. |
-| 5b. **External pentest** | If explicitly authorized, runs installed `nmap`, `nuclei` and `nikto` against the project's configured production server. Targets must be on the operator-configured allowlist; `safe` mode excludes intrusive templates and scripts. |
-| 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON to `harness-artifacts/<project>-<hash>/` next to the settings database – never inside the audited repository. Opening GitHub issues and e-mailing the report are **opt-in** per run. External pentest findings are never published as issues, and duplicates are skipped. |
+| 6. **Reporting** | Writes `REPORT.md`, `findings.json` and SecuritySkills-normalized JSON to `harness-artifacts/<project>-<hash>/` next to the settings database – never inside the audited repository. Opening GitHub issues and e-mailing the report are **opt-in** per run, and duplicates are skipped. |
 
 **Profiles**: *Quick* covers 8 units, *Standard* 18, and *Deep* 35 including general logic files, with larger skill
 budgets. The target can be the active workspace or any GitHub or GitLab repository the saved tokens can reach –
@@ -484,33 +482,6 @@ provider; if a private repository cannot be cloned, the log explains which token
 (GitHub: `repo` scope or fine-grained *Contents: read*; GitLab: `read_repository`).
 The live card shows the stage, counters, applied skills and the log. Tokens are added to the "Saved vs Anthropic"
 counter.
-
-### External pentest (authorized servers only)
-
-The harness can also pentest a server you own. The target is never taken from the prompt: it must be configured as
-the project's production server under **Settings → Security** (or the global security target). Each run additionally
-requires the **authorization** checkbox and a non-empty **Authorized by**. **Allow any URL** is off by default; turn it
-on to scan a target override that is not one of the configured servers. Either way, metadata/link-local hosts,
-embedded credentials, non-HTTP schemes and non-canonical IP spellings stay blocked. Host names are resolved first and
-every resolved address is checked, so a name cannot point the scan at a blocked or (unless
-`OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE=1`) private address. A pentest-only run needs no code workspace.
-
-A saved production token is kept when you change the server URL or create a schedule; an empty token field means
-"unchanged". Tick **Clear saved token** to remove it.
-
-- **Tools**: `nmap` (top ports + version detection), `nuclei` (CVE/misconfiguration templates) and `nikto`, when
-  installed. Nothing is installed automatically.
-- **Safe mode** (default) uses `--version-light` and excludes the `intrusive,dos,fuzz` nuclei tags. **Full mode**
-  enables nmap default scripts and intrusive nuclei templates.
-- **Blocked targets**: metadata/link-local hosts (`169.254.169.254`, `metadata.google.internal`), URLs with embedded
-  credentials and non-HTTP schemes are always rejected.
-- **Auditability**: commands are argv lists (no shell) and are written to the run log. Findings appear in
-  `REPORT.md` and `findings.json` under "External Pentest Scope".
-- **Pentest only**: skip the code audit and run just the server scan.
-
-API: `pentest_authorized`, `pentest_authorized_by`, `pentest_targets`, `pentest_mode` (`safe|full`), `pentest_only`,
-`pentest_allow_any` (default `false`; bypasses the allowlist but not the hard target blocks), `create_issues` and
-`send_email` (both default `false`).
 
 ### SecuritySkills playbooks
 
@@ -609,7 +580,7 @@ API:
 
 ```text
 GET  /api/harness/skills                  → skill catalog
-POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills, pentest_authorized, pentest_authorized_by, pentest_targets, pentest_mode, pentest_only, pentest_allow_any}
+POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills}
 GET  /api/harness/runs | /api/harness/run/<id>
 GET  /api/security/overview               → local security overview snapshot
 ```
