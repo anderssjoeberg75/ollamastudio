@@ -6,7 +6,6 @@ Implementerar en rigorös 6-fasig sårbarhetsgranskning enligt Cloudflares arkit
 3. VDH: Attack-Class Hunting (Jakt med specialistagenter: Auth, Injection, Memory, RPC, etc.)
 4. Candidate Generation (Insamling av strukturerade kandidatfynd)
 5. VVS: Adversarial Validation (Oberoende modell motbevisar/verifierar fynden)
-5b. External Pentest (icke-destruktiva nätverksskanningar mot uttryckligen auktoriserade servrar)
 6. Target-Neutral Reporting & Issue Creation (Genererar REPORT.md, findings.json samt GitHub Issues)
 
 SecuritySkills-integration (UnitOneAI SecuritySkills, MIT + 22 specialist-skills från
