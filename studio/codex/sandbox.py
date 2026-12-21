@@ -163,6 +163,8 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
             cmd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             stdin=subprocess.DEVNULL
         )

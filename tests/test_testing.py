@@ -1,5 +1,6 @@
 """Tester för testverifieringsmodulen i studio.codex.testing."""
 import os
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
@@ -7,6 +8,21 @@ from studio.codex.testing import find_test_runner, run_project_tests
 
 
 class TestProjectTesting(unittest.TestCase):
+    def test_passing_suite_with_non_utf8_output(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "test_output.py"), "w", encoding="utf-8") as f:
+                f.write("import os, unittest\n"
+                        "class TestOutput(unittest.TestCase):\n"
+                        "    def test_output(self):\n"
+                        "        os.write(1, b'ok\\xe9')\n")
+            runner = ([sys.executable, "-m", "unittest"], "unittest")
+            with patch("studio.codex.testing.find_test_runner", return_value=runner), \
+                 patch("studio.codex.testing.code_run_enabled", return_value=True), \
+                 patch("studio.codex.testing.sandbox_enabled", return_value=False):
+                passed, summary, details = run_project_tests(root)
+            self.assertTrue(passed, summary)
+            self.assertIn("ok\ufffd", details)
+
     def test_disabled_execution_does_not_discover_or_run_commands(self):
         with patch("studio.codex.testing.code_run_enabled", return_value=False, create=True), \
              patch("studio.codex.testing.find_test_runner") as find, \

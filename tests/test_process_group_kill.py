@@ -52,6 +52,16 @@ class ProcessGroupKillTests(unittest.TestCase):
             proc.run_killable([sys.executable, self.script, self.pidfile], timeout=2)
         self.assertTrue(_gone(self._child_pid()))
 
+    def test_run_killable_decodes_output_without_losing_exit_status(self):
+        cmd = [sys.executable, "-c", r"import os; os.write(1, b'ok\xe9'); os.write(2, b'\xff!'); raise SystemExit(7)"]
+        result = proc.run_killable(cmd, timeout=10)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (7, "ok\ufffd", "\ufffd!"))
+
+    def test_run_killable_preserves_binary_output(self):
+        cmd = [sys.executable, "-c", r"import os; os.write(1, b'ok\xe9')"]
+        result = proc.run_killable(cmd, timeout=10, text=False)
+        self.assertEqual(result.stdout, b"ok\xe9")
+
     def test_run_killable_returns_completed_process(self):
         p = proc.run_killable([sys.executable, "-c", "print('hi')"], timeout=10)
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "hi"))
