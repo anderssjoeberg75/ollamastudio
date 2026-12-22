@@ -26,7 +26,9 @@ _GIT_HARDEN = [
     "-c", "core.hooksPath=/dev/null",
     "-c", "protocol.ext.allow=never",
     "-c", "core.pager=cat",
-    "-c", "diff.external=",
+    "-c", "diff.ignoreSubmodules=all",
+    "-c", "status.submoduleSummary=false",
+    "-c", "submodule.recurse=false",
     # Inget i repots konfiguration får starta program på värden (Issue #186).
     "-c", "commit.gpgSign=false",
     "-c", "tag.gpgSign=false",
@@ -46,7 +48,8 @@ def _driver_overrides(root, env):
     try:
         p = subprocess.run(["git"] + _GIT_HARDEN + ["config", "--includes", "--name-only",
                                                     "--get-regexp", _DRIVER_KEYS_RE],
-                           cwd=root, capture_output=True, text=True, timeout=10, env=env)
+                           cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=10, env=env)
     except Exception:
         return []
     out = []
@@ -69,11 +72,13 @@ def _git(args, timeout=30, extra_env=None, cwd=None):
     env["GIT_ATTR_NOSYSTEM"] = "1"
     # Leta aldrig upp ett föräldrarepo ovanför arbetsytan (Issue #148).
     env["GIT_CEILING_DIRECTORIES"] = os.path.dirname(os.path.realpath(root))
+    env.pop("GIT_EXTERNAL_DIFF", None)
     if extra_env:
         env.update(extra_env)
     try:
         p = subprocess.run(["git"] + _GIT_HARDEN + _driver_overrides(root, env) + list(args), cwd=root,
-                           capture_output=True, text=True, timeout=timeout, env=env)
+                           capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, env=env)
         return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
     except subprocess.TimeoutExpired:
         return 1, "", "git took too long (timeout)"
@@ -175,7 +180,7 @@ def git_status_info():
     """Sammanfattning av arbetsytans git-läge för UI:t."""
     if not git_is_repo():
         return {"repo": False}
-    rc, out, _ = _git(["status", "--porcelain"])
+    rc, out, _ = _git(["status", "--porcelain", "--ignore-submodules=all"])
     changes = [l for l in out.splitlines() if l.strip()] if rc == 0 else []
     info = git_remote_info()
     owner, repo = (info["owner"], info["repo"]) if info else (None, None)
@@ -205,7 +210,7 @@ def git_status_info():
 
 
 def git_diff_text(path=None):
-    args = ["diff"]
+    args = ["diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all"]
     if path:
         args += ["--", path]
     rc, out, err = _git(args)

@@ -596,6 +596,9 @@ def agent_tool_exec(name, args, ctx=None):
                 return ("ERROR: command execution is disabled. The user can enable it under "
                         "⚙ Settings → Codex. Continue without running commands.",
                         {"summary": "körning avstängd"})
+            if getattr(ctx, "headless", False) and not getattr(ctx, "policy", {}).get("run", False):
+                return (_denied("the command `%s`" % cmd),
+                        {"summary": "nekat: " + cmd[:50], "denied": True})
             listed = code_run_allowed(cmd)
             if not listed:
                 # Utanför allowlist: fråga om lov (eller kör direkt i fria händer-läget).

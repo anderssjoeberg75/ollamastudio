@@ -384,11 +384,46 @@ def _build_fetch_opener(scheme):
         _PinnedHTTPHandler(), _PinnedHTTPSHandler(), _SafeRedirect)
 
 
+from html.parser import HTMLParser as _HTMLParser
+
+_SKIP_HTML_TAGS = {"script", "style", "noscript", "svg", "template"}
+_BLOCK_HTML_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer"}
+
+
+class _TextExtractor(_HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._skip = 0
+        self._parts = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in _SKIP_HTML_TAGS:
+            self._skip += 1
+        elif t in _BLOCK_HTML_TAGS:
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in _SKIP_HTML_TAGS and self._skip > 0:
+            self._skip -= 1
+        elif t in _BLOCK_HTML_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data):
+        if self._skip == 0 and data:
+            self._parts.append(data)
+
+
 def html_to_text(html):
-    """Grov men robust textutvinning ur HTML – bara standardbiblioteket."""
-    html = _DROP_BLOCK_RE.sub(" ", html or "")
-    html = _BLOCK_END_RE.sub("\n", html)
-    text = _html.unescape(_TAG_RE.sub(" ", html))
+    """Linjär (ReDoS-fri) textutvinning ur HTML – bara standardbiblioteket."""
+    parser = _TextExtractor()
+    try:
+        parser.feed(html or "")
+        parser.close()
+    except Exception:
+        pass
+    text = "".join(parser._parts)
     lines = [" ".join(line.split()) for line in text.splitlines()]
     return "\n".join(line for line in lines if line)
 

@@ -140,6 +140,8 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             return
 
         if path in ("/mcp", "/api/mcp"):
+            if not self._auth_ok():
+                return self._send_json({"error": "unauthorized"}, 401)
             return self._send_json({
                 "name": "ollama-studio",
                 "mcp": setting_bool("mcp_enabled"),

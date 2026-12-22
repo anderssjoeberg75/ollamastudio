@@ -32,7 +32,7 @@ TOKEN = os.environ.get("OLLAMA_STUDIO_TOKEN", "").strip()
 
 
 def _host_is_loopback(host):
-    return (host or "").strip().lower() in ("127.0.0.1", "localhost", "::1", "")
+    return (host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
 
 
 # Projektets rot – mappen som ollama_web.py ligger i, alltså EN nivå upp från
