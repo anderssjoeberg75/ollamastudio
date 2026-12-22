@@ -46,6 +46,25 @@ class HarnessVvsTuningTests(unittest.TestCase):
         self.assertEqual(captured["payload"].get("model"), "gemma4:12b")
         self.assertGreaterEqual(captured["timeout"], 180)
 
+    def test_dynamic_model_selection_separates_vdh_coder_and_vvs_reasoner(self):
+        models = [
+            {"name": "qwen2.5-coder:14b"},
+            {"name": "qwen3.5:9b"},
+            {"name": "WhiteRabbitNeo/WhiteRabbitNeo-2.5-Qwen-2.5-Coder-7B:latest"},
+        ]
+
+        def fake_urlopen(req, timeout=5):
+            if req.full_url.endswith("/api/tags"):
+                return _resp({"models": models})
+            return _resp({"models": []})
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            vdh = engine._pick_ollama_model("http://127.0.0.1:11434", "auto/best-coding")
+            vvs = engine._pick_ollama_model("http://127.0.0.1:11434", "auto/best-reasoning")
+
+        self.assertEqual(vdh, "qwen2.5-coder:14b")
+        self.assertEqual(vvs, "qwen3.5:9b")
+
     @patch("studio.harness.engine._llm_chat")
     def test_min_confidence_and_relaxed_gate_confirm_backend_finding(self, chat):
         # Backend service file: direct_entrypoint=0.2 (would fail Q1 in strict_gate=True),

@@ -61,11 +61,29 @@ def _pick_ollama_model(base, requested_model=None):
         except Exception:
             continue
     if installed:
-        if requested_model and "reasoning" in str(requested_model).lower():
-            for pref in ("gemma4:12b", "qwen3-coder:30b"):
-                if pref in installed:
-                    return pref
         from ..models import select_optimal_model
+        if requested_model and "reasoning" in str(requested_model).lower():
+            # Välj bästa oberoende resonemangsmodell bland installerade modeller (dynamiskt)
+            coder = select_optimal_model(installed, task="code")
+            def _reason_score(name):
+                n = name.lower()
+                s = 0
+                if "gemma4" in n or "gemma3" in n:
+                    s += 90
+                elif "qwen3.5" in n or "qwen3:" in n:
+                    s += 85
+                elif "deepseek-r1" in n:
+                    s += 70
+                elif "llama3" in n or "mistral" in n or "phi4" in n:
+                    s += 65
+                elif "coder" in n:
+                    s += 50
+                if name != coder:
+                    s += 15  # premiera oberoende modell för adversarial VVS
+                if any(sz in n for sz in (":12b", ":14b", ":9b", ":8b")):
+                    s += 10  # snabb och ryms 100% i VRAM vid parallell VVS
+                return s
+            return max(installed, key=_reason_score)
         best = select_optimal_model(installed, task="code")
         if best:
             return best
