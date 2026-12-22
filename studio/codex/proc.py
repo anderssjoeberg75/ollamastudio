@@ -23,6 +23,8 @@ def run_killable(cmd, *, timeout, cwd=None, env=None, text=True, input=None):
     kastar subprocess.TimeoutExpired – efter att hela processgruppen dödats."""
     kw = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd, env=env, text=text,
               stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL)
+    if text:
+        kw.update(encoding="utf-8", errors="replace")
     if os.name == "posix":
         kw["start_new_session"] = True
     else:

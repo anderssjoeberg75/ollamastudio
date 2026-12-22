@@ -25,7 +25,7 @@ def _git(d, *args, timeout=120):
     """git i appmappen med fast språk – utdata tolkas aldrig, men felmeddelanden blir förutsägbara."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
     return subprocess.run(["git"] + list(args), cwd=d, env=env,
-                          capture_output=True, text=True, timeout=timeout)
+                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
 
 
 def _head(d):
@@ -91,12 +91,12 @@ def _self_update_locked():
                 if os.path.isdir(os.path.join(d, "studio")):
                     chk = subprocess.run(
                         [sys.executable, "-c", "import studio.web.server, ollama_web"],
-                        cwd=d, env=test_env, capture_output=True, text=True, timeout=60
+                        cwd=d, env=test_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
                     )
                 else:
                     chk = subprocess.run(
                         [sys.executable, "-m", "compileall", "-q", d],
-                        cwd=d, env=test_env, capture_output=True, text=True, timeout=60
+                        cwd=d, env=test_env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60
                     )
             failed, detail = chk.returncode != 0, (chk.stderr or chk.stdout or "").strip()
         except (subprocess.TimeoutExpired, OSError) as e:

@@ -301,7 +301,7 @@ class IssueFixerRunner(threading.Thread):
             if shutil.which("bandit") and any(f.endswith(".py") for f in os.listdir(repo_dir)):
                 try:
                     cmd_b = ["bandit", "-r", repo_dir, "-f", "json", "-q"]
-                    res_b = subprocess.run(cmd_b, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
+                    res_b = subprocess.run(cmd_b, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=30)
                     if res_b.stdout:
                         b_data = json.loads(res_b.stdout)
                         high_issues = [r for r in b_data.get("results", []) if r.get("issue_severity", "").lower() in ("high", "medium")]
@@ -318,7 +318,7 @@ class IssueFixerRunner(threading.Thread):
             if shutil.which("semgrep"):
                 try:
                     cmd_s = ["semgrep", "--config=auto", "--json", "--quiet", "--max-target-bytes=500000", repo_dir]
-                    res_s = subprocess.run(cmd_s, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=40)
+                    res_s = subprocess.run(cmd_s, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=40)
                     if res_s.stdout:
                         s_data = json.loads(res_s.stdout)
                         errors = [r for r in s_data.get("results", []) if r.get("extra", {}).get("severity") == "ERROR"]
@@ -335,7 +335,7 @@ class IssueFixerRunner(threading.Thread):
             if shutil.which("gitleaks"):
                 try:
                     cmd_g = ["gitleaks", "detect", "--no-git", "--source", repo_dir, "-v"]
-                    res_g = subprocess.run(cmd_g, capture_output=True, text=True, timeout=20)
+                    res_g = subprocess.run(cmd_g, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
                     if res_g.returncode == 0:
                         self._log("Gitleaks Scan: 0 hardcoded secrets. Clean!")
                         test_results.append("Gitleaks Secrets Scan: CLEAN")

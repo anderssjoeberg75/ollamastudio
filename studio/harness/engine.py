@@ -764,7 +764,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if shutil.which("bandit"):
             try:
                 cmd = ["bandit", "-r", root_dir, "-f", "json", "-q"]
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=30)
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=30)
                 if res.stdout:
                     b_data = json.loads(res.stdout)
                     for item in b_data.get("results", [])[:25]:
@@ -785,7 +785,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if shutil.which("semgrep"):
             try:
                 cmd = ["semgrep", "--config=auto", "--json", "--quiet", "--max-target-bytes=500000", root_dir]
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=40)
+                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=40)
                 if res.stdout:
                     s_data = json.loads(res.stdout)
                     for item in s_data.get("results", [])[:25]:
