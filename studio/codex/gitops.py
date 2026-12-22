@@ -79,7 +79,7 @@ def _git(args, timeout=30, extra_env=None, cwd=None):
         p = subprocess.run(["git"] + _GIT_HARDEN + _driver_overrides(root, env) + list(args), cwd=root,
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=timeout, env=env)
-        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+        return p.returncode, (p.stdout or "").rstrip("\r\n"), (p.stderr or "").strip()
     except subprocess.TimeoutExpired:
         return 1, "", "git took too long (timeout)"
     except Exception as e:

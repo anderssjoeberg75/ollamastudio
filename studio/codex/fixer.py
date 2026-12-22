@@ -39,6 +39,24 @@ _active_fix_tasks = {}
 _fix_tasks_lock = threading.Lock()
 
 
+def _filename_mentioned(filename, text):
+    """Kontrollera om ett filnamn nämns som ett helt namn (inte som delsträng i annat namn, Issue #256)."""
+    if not (filename and text):
+        return False
+    return bool(re.search(r"(?<![A-Za-z0-9_.-])" + re.escape(filename) + r"(?![A-Za-z0-9_.-])", text))
+
+
+def _extract_fenced_code(raw_text):
+    """Extrahera yttersta kodblocket utan att kapas vid inre ``` (Issue #230)."""
+    if not raw_text:
+        return ""
+    m = re.search(r"```[^\r\n]*\r?\n(.*)\r?\n```", raw_text, re.DOTALL)
+    if m:
+        return m.group(1) + ("\n" if not m.group(1).endswith("\n") else "")
+    m2 = re.search(r"```(?:\w+)?\n(.*?)```", raw_text, re.DOTALL)
+    return m2.group(1) if m2 else ""
+
+
 def _safe_repo_path(repo_dir, rel):
     """Säker sökvägskontroll som förhindrar path traversal och symlänkflykt (Issue #17)."""
     parts = (rel or "").replace("\\", "/").split("/")
@@ -204,7 +222,7 @@ class IssueFixerRunner(threading.Thread):
                         p_file = os.path.join(root, f)
                         if os.path.islink(p_file):
                             continue
-                        if f in self.issue_body and f.endswith((".py", ".js", ".ts", ".go", ".rs")):
+                        if _filename_mentioned(f, self.issue_body) and f.endswith((".py", ".js", ".ts", ".go", ".rs")):
                             safe_cand = _safe_repo_path(repo_dir, os.path.relpath(p_file, repo_dir))
                             if safe_cand:
                                 target_file = os.path.relpath(safe_cand, repo_dir).replace("\\", "/")
@@ -251,9 +269,9 @@ class IssueFixerRunner(threading.Thread):
                 raw_text = _ask_model(prompt)
                 tok_count = getattr(_ask_model, "last_usage", 0) or (len(prompt) + 2000) // 4
                 self.tokens_used += tok_count
-                match = re.search(r"```(?:\w+)?\n(.*?)```", raw_text, re.DOTALL)
-                if match:
-                    updated_code = match.group(1)
+                extracted = _extract_fenced_code(raw_text)
+                if extracted:
+                    updated_code = extracted
                 else:
                     self._log("Model response contained no fenced code block; no patch applied.")
             except _SkipPatch:

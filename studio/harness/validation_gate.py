@@ -116,43 +116,47 @@ def evaluate_7question_gate(candidate: Dict[str, Any], code_context: str = "") -
     comb = f"{title} {problem}".lower()
     
     answers = {}
+    first_fail = None
 
     # Q1: Entrypoint
     answers["Q1_has_entrypoint"] = _score(candidate, "direct_entrypoint") >= 0.3
-    if not answers["Q1_has_entrypoint"]:
-        return False, "Gate Fail [Q1]: No reachable entrypoint or input vector identified.", answers
+    if not answers["Q1_has_entrypoint"] and first_fail is None:
+        first_fail = "Gate Fail [Q1]: No reachable entrypoint or input vector identified."
 
     # Q2: Preconditions
     theoretical_phrases = ["could theoretically", "if an attacker with root", "requires physical access", "hypothetical"]
     answers["Q2_realistic_preconditions"] = not any(p in comb for p in theoretical_phrases)
-    if not answers["Q2_realistic_preconditions"]:
-        return False, "Gate Fail [Q2]: Requires unrealistic attacker preconditions or theoretical access.", answers
+    if not answers["Q2_realistic_preconditions"] and first_fail is None:
+        first_fail = "Gate Fail [Q2]: Requires unrealistic attacker preconditions or theoretical access."
 
     # Q3: Real Harm / Impact
     harmless_phrases = ["wrong implementation but harmless", "best practice only", "no security impact", "informational only"]
     answers["Q3_causes_real_harm"] = not any(p in comb for p in harmless_phrases)
-    if not answers["Q3_causes_real_harm"]:
-        return False, "Gate Fail [Q3]: Defect causes no measurable security harm or privilege gain.", answers
+    if not answers["Q3_causes_real_harm"] and first_fail is None:
+        first_fail = "Gate Fail [Q3]: Defect causes no measurable security harm or privilege gain."
 
     # Q4: Missing Sanitization
     answers["Q4_lacks_sanitization"] = _score(candidate, "no_sanitization_found") >= 0.3
-    if not answers["Q4_lacks_sanitization"]:
-        return False, "Gate Fail [Q4]: Robust framework sanitization or casting exists in flow.", answers
+    if not answers["Q4_lacks_sanitization"] and first_fail is None:
+        first_fail = "Gate Fail [Q4]: Robust framework sanitization or casting exists in flow."
 
     # Q5: Not purely stylistic
     answers["Q5_not_stylistic"] = not ("code quality" in comb or "lint warning" in comb)
-    if not answers["Q5_not_stylistic"]:
-        return False, "Gate Fail [Q5]: Pure code-style/linter item, not a functional vulnerability.", answers
+    if not answers["Q5_not_stylistic"] and first_fail is None:
+        first_fail = "Gate Fail [Q5]: Pure code-style/linter item, not a functional vulnerability."
 
     # Q6: Active code
     answers["Q6_active_code"] = not ("deprecated and unreferenced" in comb or "unused dead code" in comb)
-    if not answers["Q6_active_code"]:
-        return False, "Gate Fail [Q6]: Code is unreachable or dead.", answers
+    if not answers["Q6_active_code"] and first_fail is None:
+        first_fail = "Gate Fail [Q6]: Code is unreachable or dead."
 
     # Q7: Practical PoC feasibility
     poc = _poc_text(candidate.get("poc"))
     answers["Q7_poc_feasible"] = bool(poc and poc.lower() not in ("none", "n/a", "no poc")) or _score(candidate, "exploitation_feasibility") >= 0.4
-    if not answers["Q7_poc_feasible"]:
-        return False, "Gate Fail [Q7]: Unable to formulate any actionable exploit payload or reproduction step.", answers
+    if not answers["Q7_poc_feasible"] and first_fail is None:
+        first_fail = "Gate Fail [Q7]: Unable to formulate any actionable exploit payload or reproduction step."
+
+    if first_fail is not None:
+        return False, first_fail, answers
 
     return True, "Passed 7-Question Validation Gate (Rule 0 verified)", answers

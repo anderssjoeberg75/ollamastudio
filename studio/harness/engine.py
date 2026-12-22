@@ -45,6 +45,14 @@ _active_runners = {}
 _runner_lock = threading.Lock()
 
 
+_NON_CHAT_MODEL_MARKERS = ("guard", "embed", "rerank", "bge-", "minilm")
+
+
+def _is_usable_chat_model(name):
+    n = str(name or "").lower()
+    return bool(n) and not any(m in n for m in _NON_CHAT_MODEL_MARKERS)
+
+
 def _pick_ollama_model(base, requested_model=None):
     """Väljer optimal lokal Ollama-modell för VDH (kod) respektive VVS (resonemang)."""
     base_url = base.rstrip("/")
@@ -56,7 +64,7 @@ def _pick_ollama_model(base, requested_model=None):
                 data = json.loads(resp.read().decode("utf-8", "replace"))
             for m in (data.get("models") or []):
                 name = m.get("name") or m.get("model") or ""
-                if name and name not in installed:
+                if name and _is_usable_chat_model(name) and name not in installed:
                     installed.append(name)
         except Exception:
             continue
@@ -200,6 +208,14 @@ def init_harness_db():
             except Exception:
                 pass
             conn.commit()
+            with _runner_lock:
+                active = set(_active_runners.keys())
+            if not active:
+                conn.execute(
+                    "UPDATE vulnerability_harness_runs SET status = 'interrupted', stage = 'interrupted' "
+                    "WHERE status = 'running'"
+                )
+                conn.commit()
         finally:
             conn.close()
 
@@ -342,17 +358,29 @@ def _should_include_mutation_ladder(attack_class):
 
 
 def _normalize_vdh_items(parsed):
-    """Normalisera VDH-svar: acceptera både JSON-listor och wrapper-objekt ({findings: [...]})."""
+    """Normalisera VDH-svar: acceptera både JSON-listor och wrapper-objekt ({findings: [...]}).
+    Strippar LLM-injekterade kedjefält (Issue #267) så att Never-Submit inte kan kringgås."""
+    items = []
     if isinstance(parsed, list):
-        return parsed
-    if isinstance(parsed, dict):
+        items = parsed
+    elif isinstance(parsed, dict):
         for key in ("vulnerabilities", "findings", "results", "candidates", "issues", "items"):
             val = parsed.get(key)
             if isinstance(val, list):
-                return val
-        if parsed.get("title") and parsed.get("problem"):
-            return [parsed]
-    return []
+                items = val
+                break
+        else:
+            if parsed.get("title") and parsed.get("problem"):
+                items = [parsed]
+    cleaned = []
+    for item in items:
+        if isinstance(item, dict):
+            item = dict(item)
+            item.pop("chain", None)
+            item.pop("is_chained", None)
+            item.pop("pending_never_submit", None)
+            cleaned.append(item)
+    return cleaned
 
 
 # Jägar-agenternas roller. Varje fil granskas av flera agenter med olika fokus samtidigt;
@@ -1216,6 +1244,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
         if not text:
             return None
         text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
+        text = re.sub(r'<think>.*$', '', text, flags=re.DOTALL)
         text = re.sub(r'```(?:json)?\s*', '', text)
         text = text.replace('```', '').strip()
         try:
@@ -1615,6 +1644,14 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
                 (run_id, project, profile, time.time())
             )
             conn.commit()
+            with _runner_lock:
+                active = set(_active_runners.keys())
+            if not active:
+                conn.execute(
+                    "UPDATE vulnerability_harness_runs SET status = 'interrupted', stage = 'interrupted' "
+                    "WHERE status = 'running'"
+                )
+                conn.commit()
         finally:
             conn.close()
 

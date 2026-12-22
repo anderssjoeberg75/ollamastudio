@@ -146,13 +146,14 @@ def select_best_model_for_task(text="", labels="", installed_models=None, prefer
     task_type = classify_task(text, labels)
     agy_ok = antigravity_available() and not prefer_local
 
+    _skip = ("guard", "embed", "rerank", "bge-", "minilm")
     installed_names = []
     for m in (installed_models or []):
         if isinstance(m, dict):
             name = m.get("name") or m.get("model") or ""
         else:
             name = str(m or "")
-        if name:
+        if name and not any(k in name.lower() for k in _skip):
             installed_names.append(name)
     
     # Hitta bästa lokala modell bland installerade (Llama prioriteras alltid i första hand)
