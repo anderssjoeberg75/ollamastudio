@@ -50,15 +50,25 @@ LADDERS = {
 
 def get_mutation_ladder(attack_type: str) -> List[tuple]:
     """Hämtar payload mutation ladder för en viss attacktyp."""
-    attack_type = attack_type.lower()
+    low = (attack_type or "").lower()
     for k, v in LADDERS.items():
-        if k in attack_type or attack_type in k:
+        if k in low or (low and low in k):
             return v
+    if any(w in low for w in ("sql", "data access", "database", "injection", "query")):
+        return LADDERS["sqli"]
+    if any(w in low for w in ("xss", "script", "web", "template", "html")):
+        return LADDERS["xss"]
+    if any(w in low for w in ("path", "traversal", "file", "lfi")):
+        return LADDERS["path_traversal"]
+    if any(w in low for w in ("command", "shell", "exec", "rce")):
+        return LADDERS["command_injection"]
+    if "ssrf" in low or "url" in low:
+        return LADDERS["ssrf"]
     return [
         ("Level 1: Baseline Input", "test_payload"),
         ("Level 2: URL Encoded", "%74%65%73%74"),
         ("Level 3: Special Character Probe", "'\"`$><&;"),
-        ("Level 4: Boundary Overflow", "A" * 1024)
+        ("Level 4: Boundary Probe", "A" * 64)
     ]
 
 

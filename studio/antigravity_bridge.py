@@ -166,8 +166,9 @@ class AntigravityStream:
         # Den externa agenten får bara agera utan egna godkännanden när användaren
         # själv valt "fria händer" i en interaktiv körning – aldrig headless/schemalagt.
         try:
-            from .config import code_mode
-            full = code_mode() == "full"
+            from .config import code_enabled, code_mode
+            from .codex.commands import code_run_enabled
+            full = code_enabled() and code_run_enabled() and code_mode() == "full"
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             full = False

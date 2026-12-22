@@ -33,7 +33,7 @@ from .testing import run_project_tests
 
 log = get_logger("ollamastudio.issue_fixer")
 # Metadata som fixern aldrig får skriva: hooks/konfig och CI-flöden (Issue #128).
-_PROTECTED_PARTS = {".git", ".github"}
+_PROTECTED_PARTS = {".git", ".github", ".gitlab-ci.yml"}
 
 _active_fix_tasks = {}
 _fix_tasks_lock = threading.Lock()

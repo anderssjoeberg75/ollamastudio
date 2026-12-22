@@ -572,8 +572,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
             # Ett valt repo ("ägare/repo", "grupp/under/projekt" eller en URL) klonas – privata
             # repon via den sparade tokenen för GitHub eller GitLab.
             proj = (self.project or "").strip()
-            is_repo = ("/" in proj and not os.path.isabs(proj)) or "github.com" in proj.lower() \
-                or "gitlab" in proj.lower()
+            expanded_proj = os.path.expanduser(proj) if proj.startswith("~") else proj
+            if os.path.isabs(expanded_proj) and os.path.isdir(expanded_proj):
+                target_path = target_path or expanded_proj
+                is_repo = False
+            else:
+                is_repo = ("/" in proj and not os.path.isabs(expanded_proj)) or "github.com" in proj.lower() \
+                    or "gitlab" in proj.lower()
             if is_repo:
                 self.stage = "cloning"
                 self.progress = 5

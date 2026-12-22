@@ -89,6 +89,8 @@ class AntigravityPermissionTests(unittest.TestCase):
         proc.stderr = iter([])
         with patch("studio.antigravity_bridge.find_agy_bin", return_value="/bin/agy"), \
                 patch("studio.config.code_mode", return_value=mode), \
+                patch("studio.config.code_enabled", return_value=True), \
+                patch("studio.codex.commands.code_run_enabled", return_value=True), \
                 patch("studio.config.code_workspace_root", return_value=None), \
                 patch.dict("os.environ", {"GITHUB_TOKEN": "ghp_x", "MY_SECRET": "s", "OPENAI_API_KEY": "k"}), \
                 patch("subprocess.Popen", return_value=proc) as popen:
@@ -102,6 +104,16 @@ class AntigravityPermissionTests(unittest.TestCase):
         self.assertNotIn("--dangerously-skip-permissions", popen.call_args.args[0])
         popen, _ = self._start("full")
         self.assertIn("--dangerously-skip-permissions", popen.call_args.args[0])
+        # #220: even in full mode, disabled code_run_enabled must not pass --dangerously-skip-permissions
+        proc = MagicMock(stdout=io.BytesIO(b""), stderr=io.BytesIO(b""), stdin=MagicMock())
+        with patch("studio.antigravity_bridge.find_agy_bin", return_value="/bin/agy"), \
+                patch("studio.config.code_mode", return_value="full"), \
+                patch("studio.config.code_enabled", return_value=True), \
+                patch("studio.codex.commands.code_run_enabled", return_value=False), \
+                patch("studio.config.code_workspace_root", return_value=None), \
+                patch("subprocess.Popen", return_value=proc) as popen2:
+            AntigravityStream([{"role": "user", "content": "hi"}], "antigravity:m", headless=False)
+        self.assertNotIn("--dangerously-skip-permissions", popen2.call_args.args[0])
 
     def test_prompt_goes_through_stdin_not_argv(self):
         big = "A" * (200 * 1024)

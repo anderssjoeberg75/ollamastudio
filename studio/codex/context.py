@@ -100,12 +100,13 @@ def prune_convo(convo, budget):
     # Fäst systemprompten (out[0]) och användarens ursprungliga uppgiftsfråga (inte verktygsresultat).
     # Kasta istället äldre par av assistent och verktygsresultat från mitten.
     if total() > budget and len(out) > 2:
-        # Hitta index för första riktiga användarfrågan
+        # Fäst systemprompten (0) samt den SENASTE riktiga användarfrågan (Issue #233).
         pinned_indices = {0}
-        for idx, m in enumerate(out):
+        for idx in range(len(out) - 1, 0, -1):
+            m = out[idx]
             if m.get("role") == "user" and not is_tool_result(m):
                 pinned_indices.add(idx)
-                break  # Fäst den första användarfrågan
+                break
 
         i = 1
         while i < len(out) - 1 and total() > budget:

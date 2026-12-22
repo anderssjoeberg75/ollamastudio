@@ -23,7 +23,7 @@ CODE_RUN_OUTPUT_CAP = 20000
 _SHELL_META = re.compile(r"[;&|<>`\n\r]")
 
 # Issue #27: Delad säker miljö som rensar alla tokens och hemligheter
-_SECRET_ENV_RE = re.compile(r"(TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL|_KEY$)", re.I)
+_SECRET_ENV_RE = re.compile(r"(TOKEN|SECRET|PASSWORD|_PASS$|API_KEY|ACCESS_KEY|PRIVATE|CREDENTIAL|_KEY$)", re.I)
 
 
 def safe_env(extra=None):
@@ -140,6 +140,8 @@ def _extra_args_allowed(tool, args, positional=0):
                     if i >= len(args):
                         return False
                     value = args[i]
+                if value.startswith("@"):
+                    return False
                 if kind == _PATH and not _inside_workspace(value):
                     return False
         else:
