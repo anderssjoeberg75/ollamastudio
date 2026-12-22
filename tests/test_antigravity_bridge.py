@@ -1,4 +1,5 @@
 """Tester för Antigravity & Claude prenumerationsbrygga."""
+import io
 import json
 import subprocess
 import unittest
