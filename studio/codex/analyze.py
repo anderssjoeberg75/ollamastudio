@@ -69,12 +69,12 @@ def invalidate(root=None):
 
 
 def _symbols_python(text):
-    """Toppnivåns funktioner och klasser (plus metoder) via ast."""
+    """Toppnivåns funktioner och klasser (plus metoder) via ast (Issue #232)."""
     out = []
     try:
         tree = ast.parse(text)
-    except SyntaxError:
-        return out
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return _symbols_generic(text)
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             out.append((node.name, "function", node.lineno))
@@ -182,6 +182,11 @@ def summary_line(info):
                " (cap reached)" if info["truncated"] else ""))
 
 
+def _safe_name(s):
+    """Rensa kontrolltecken/radbrytningar ur fil- och katalognamn för prompt-säkerhet (Issue #237)."""
+    return re.sub(r"[\x00-\x1f\x7f\u2028\u2029]", "?", str(s or ""))[:80]
+
+
 def project_brief(info=None, cap=1400):
     """KORT projektöversikt för systemprompten.
 
@@ -194,17 +199,17 @@ def project_brief(info=None, cap=1400):
     langs = sorted(info["langs"].items(), key=lambda kv: -kv[1])[:4]
     parts = ["THE PROJECT (analyzed when the workspace was selected):"]
     parts.append("- %d files, %s." % (info["files"],
-                 ", ".join("%s x%d" % (l, n) for l, n in langs) or "unknown language"))
+                 ", ".join("%s x%d" % (_safe_name(l), n) for l, n in langs) or "unknown language"))
     if info["key_files"]:
-        parts.append("- Key files: %s." % ", ".join(info["key_files"][:8]))
+        parts.append("- Key files: %s." % ", ".join(_safe_name(f) for f in info["key_files"][:8]))
     tops = sorted(info["top_dirs"].items(), key=lambda kv: -kv[1])[:8]
     if tops:
-        parts.append("- Top level: %s." % ", ".join("%s (%d)" % (d, n) for d, n in tops))
+        parts.append("- Top level: %s." % ", ".join("%s (%d)" % (_safe_name(d), n) for d, n in tops))
     # De filer som innehåller mest kod är oftast de som betyder något.
     biggest = sorted(info["symbols"].items(), key=lambda kv: -len(kv[1]))[:6]
     if biggest:
         parts.append("- Most code in: %s."
-                     % ", ".join("%s (%d def)" % (p, len(v)) for p, v in biggest))
+                     % ", ".join("%s (%d def)" % (_safe_name(p), len(v)) for p, v in biggest))
     parts.append("- Use TOOL find_symbol {\"name\": \"...\"} to find where something "
                  "is defined, instead of searching through files.")
     text = "\n".join(parts)

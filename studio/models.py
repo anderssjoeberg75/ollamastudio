@@ -177,7 +177,10 @@ def _pulls_count(text):
     if not m:
         return 0
     mult = {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}[m.group(2)]
-    return int(float(m.group(1)) * mult)
+    try:
+        return int(float(m.group(1)) * mult)
+    except ValueError:
+        return 0
 
 
 def parse_library_page(html):
@@ -243,21 +246,36 @@ def _builtin_library():
     return out
 
 
+LIBRARY_FAIL_TTL = 300
+
+
 def ollama_library_all(force=False):
     """Hela biblioteket, cachat i FULL_LIBRARY_TTL. Aldrig undantag: utan nät (eller
-    om sidan inte gick att tolka) returneras den inbyggda katalogen med source=builtin."""
+    om sidan inte gick att tolka) serveras gammal cache som stale=True om sådan finns,
+    annars den inbyggda katalogen (cachat kort i LIBRARY_FAIL_TTL, Issue #244)."""
     now = time.time()
     with _full_library_lock:
         hit = _full_library_cache.get("all")
-        if hit and not force and now - hit["fetched_at"] < FULL_LIBRARY_TTL:
-            return hit
+        if hit and not force:
+            ttl = FULL_LIBRARY_TTL if hit.get("source") == "ollama.com" else LIBRARY_FAIL_TTL
+            if now - hit["fetched_at"] < ttl:
+                return hit
+            if hit.get("source") == "ollama.com" and now - hit.get("failed_at", 0) < LIBRARY_FAIL_TTL:
+                return dict(hit, stale=True)
     try:
         found = parse_library_page(_fetch_library_html())
     except Exception as e:
         _log.info("Ollama library unavailable (%s) – using built-in catalog", e)
         found = []
     if not found:
-        return {"source": "builtin", "fetched_at": now, "models": _builtin_library()}
+        with _full_library_lock:
+            prev = _full_library_cache.get("all")
+            if prev and prev.get("source") == "ollama.com":
+                prev["failed_at"] = now
+                return dict(prev, stale=True)
+            fallback = {"source": "builtin", "fetched_at": now, "models": _builtin_library()}
+            _full_library_cache["all"] = fallback
+            return fallback
     result = {"source": "ollama.com", "fetched_at": now, "models": found}
     with _full_library_lock:
         _full_library_cache["all"] = result

@@ -96,8 +96,10 @@ def run_project_tests(root=None, timeout=120):
         return False, "Ingen betrodd sökväg för testkommandon", ""
 
     try:
-        # Egen processgrupp: en timeout dödar även det testerna startat (Issue #199).
-        p = run_killable(cmd, cwd=workspace, timeout=timeout, env=env)
+        # Egen processgrupp + begränsad utdatabuffert (Issue #199, #222).
+        from .commands import CODE_RUN_OUTPUT_CAP
+        p = run_killable(cmd, cwd=workspace, timeout=timeout, env=env,
+                         output_cap=CODE_RUN_OUTPUT_CAP * 4)
     except subprocess.TimeoutExpired:
         return False, f"Testkörning avbröts (timeout efter {timeout}s)", ""
     except Exception as e:

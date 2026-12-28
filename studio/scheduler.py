@@ -81,7 +81,9 @@ def _with_studio_label(labels):
 
 
 def _create_repo_issue(title, description="", labels=None, project_slug=None, provider=""):
+    from .codex.issue_text import safe_issue_markdown
     labels = _with_studio_label(labels)
+    description = safe_issue_markdown(description)
     if _provider_for(project_slug, provider) == "github":
         return github_create_issue(title, description=description, labels=labels, project_slug=project_slug)
     return gitlab_create_issue(title, description=description, labels=labels, project_slug=project_slug)
@@ -141,17 +143,33 @@ def _open_fix_request(provider, title, body, base_branch, head_branch):
     return gitlab_create_mr(title, body, target_branch=base_branch, source_branch=head_branch)
 
 
-def _list_repo_issues(project_slug=None, state="opened", provider=""):
+def _list_repo_issues(project_slug=None, state="opened", provider="", max_items=200, raise_on_error=False):
     if _provider_for(project_slug, provider) == "github":
         gh_state = "open" if state in ("opened", "open") else "all"
-        return github_list_issues(project_slug=project_slug, state=gh_state)
+        return github_list_issues(project_slug=project_slug, state=gh_state,
+                                  max_items=max_items, raise_on_error=raise_on_error)
     from .codex.gitlab import gitlab_list_issues
-    return gitlab_list_issues(project_slug=project_slug, state=state)
+    gl_state = "opened" if state in ("opened", "open") else state
+    return gitlab_list_issues(project_slug=project_slug, state=gl_state,
+                              max_items=max_items, raise_on_error=raise_on_error)
 
 _running_jobs = set()
 _running_lock = threading.Lock()
+_repo_locks = {}
+_repo_locks_guard = threading.Lock()
 _scheduler_started = False
 _scheduler_lock = threading.Lock()
+
+
+def _repo_lock(provider, slug):
+    """Lås per (provider, slug) så två scheman aldrig granskar samma klon samtidigt (Issue #228)."""
+    key = ((provider or "").lower(), (slug or "").lower())
+    with _repo_locks_guard:
+        lock = _repo_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _repo_locks[key] = lock
+        return lock
 
 
 def compute_next_run(interval_hours, run_time="", from_time=None, anchor=None):
@@ -185,6 +203,8 @@ def compute_next_run(interval_hours, run_time="", from_time=None, anchor=None):
                 cand = cand.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
             except ValueError:
                 pass
+            while cand.timestamp() <= base_ts:
+                cand += step
         return cand.timestamp()
     if run_time:
         try:
@@ -321,13 +341,15 @@ def schedule_targets(job):
     return [(job["project"], _provider_for(job["project"], provider))] if job.get("project") else []
 
 
-def _run_harness_scan(slug, provider, profile, create_issues, status_cb=None):
+def _run_harness_scan(slug, provider, profile, create_issues, status_cb=None, branch=""):
     """Kör Vulnerability Harness mot ett repo och vänta tills den är klar.
     Returnerar (ok, antal bekräftade fynd)."""
     from .harness.engine import start_vulnerability_harness
-    run_id, runner = start_vulnerability_harness(
-        project=slug, provider=provider, profile=profile, create_issues=create_issues,
-        send_email=False, return_runner=True)
+    kw = dict(project=slug, provider=provider, profile=profile, create_issues=create_issues,
+              send_email=False, return_runner=True)
+    if branch:
+        kw["branch"] = branch
+    run_id, runner = start_vulnerability_harness(**kw)
     if status_cb:
         status_cb("Sårbarhetsskanning av %s (%s)…" % (slug, run_id))
     runner.join(timeout=6 * 3600)
@@ -419,24 +441,58 @@ def schedule_get(job_id):
             conn.close()
 
 
+def _finite_ts(v):
+    """Validera att en tidsstämpel är ett ändligt flyttal (Issue #246)."""
+    import math
+    try:
+        f = float(v)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Invalid next_run") from exc
+    if not math.isfinite(f):
+        raise ValueError("Invalid next_run")
+    return f
+
+
+def _req_str_field(data, key):
+    v = data.get(key)
+    if v is None:
+        return ""
+    if not isinstance(v, str):
+        raise ValueError("Invalid %s (expected string)" % key)
+    return v.strip()
+
+
 def schedule_save(job_data):
     """Skapar eller uppdaterar ett schemalagt jobb och synkar produktionsserver samt säkerhetsläge."""
+    import math
     scheduler_db_init()
-    job_id = (job_data.get("id") or "").strip() or uuid.uuid4().hex[:10]
-    project = (job_data.get("project") or "").strip()
-    provider = (job_data.get("provider") or "").strip().lower()
+    if not isinstance(job_data, dict):
+        raise ValueError("Invalid schedule payload")
+    job_id = _req_str_field(job_data, "id") or uuid.uuid4().hex[:10]
+    project = _req_str_field(job_data, "project")
+    provider = _req_str_field(job_data, "provider").lower()
     if provider and provider not in ("github", "gitlab"):
         raise ValueError("Invalid repository provider")
-    branch = (job_data.get("branch") or "").strip()
+    branch = _req_str_field(job_data, "branch")
     run_security = 1 if job_data.get("run_security", True) else 0
     run_ponytail = 1 if job_data.get("run_ponytail", True) else 0
     # Läs nya nyckeln run_test, men acceptera äldre run_pentest från gamla API-anrop.
     run_test = 1 if job_data.get("run_test", job_data.get("run_pentest", True)) else 0
     run_resolve = 1 if job_data.get("run_resolve", False) else 0
-    interval_hours = max(1, int(job_data.get("interval_hours") or 24))
+    raw_interval = job_data.get("interval_hours")
+    if raw_interval in (None, ""):
+        interval_hours = 24
+    else:
+        try:
+            iv_f = float(raw_interval)
+            if not math.isfinite(iv_f):
+                raise ValueError("Invalid interval_hours")
+            interval_hours = max(1, min(8760, int(iv_f)))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Invalid interval_hours") from exc
     enabled = 1 if job_data.get("enabled", True) else 0
-    run_time = (job_data.get("run_time") or "").strip()
-    sec_mode = (job_data.get("sec_mode") or "").strip().lower()
+    run_time = _req_str_field(job_data, "run_time")
+    sec_mode = _req_str_field(job_data, "sec_mode").lower()
 
     # Omfång: ett repo, valda repon eller alla repon i kontot – plus schemalagd sårbarhetsskanning.
     prev = schedule_get(job_id) or {}
@@ -461,7 +517,7 @@ def schedule_save(job_data):
             raise ValueError("Select a repository")
     multi = scope != "single"
 
-    prod_server = "" if multi else (job_data.get("prod_server") or "").strip()
+    prod_server = "" if multi else _req_str_field(job_data, "prod_server")
     prod_token_input = None if multi else job_data.get("prod_token")
     # Tomt tokenfält i formuläret betyder "oförändrad", aldrig "rensa" (Issue #153).
     if not isinstance(prod_token_input, str) or not prod_token_input.strip():
@@ -511,7 +567,7 @@ def schedule_save(job_data):
             ("interval_hours" in job_data and interval_hours != existing.get("interval_hours"))
         )
         if "next_run" in job_data and job_data["next_run"]:
-            next_run = float(job_data["next_run"])
+            next_run = _finite_ts(job_data["next_run"])
         elif time_changed or not existing.get("next_run"):
             next_run = compute_next_run(interval_hours, run_time, from_time=now)
         else:
@@ -530,7 +586,7 @@ def schedule_save(job_data):
             prod_token = prod_token_input.strip()
     else:
         if "next_run" in job_data and job_data["next_run"]:
-            next_run = float(job_data["next_run"])
+            next_run = _finite_ts(job_data["next_run"])
         else:
             next_run = compute_next_run(interval_hours, run_time, from_time=now)
         last_run = 0.0
@@ -785,7 +841,7 @@ PONYTAIL_AUDIT_PROMPT = (
 
 
 def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False, provider="",
-                              allow_edits=False, issue_sink=None):
+                              allow_edits=False, issue_sink=None, allow_issues=True):
     """Kör ett granskningsvarv i bakgrunden och returnerar (antal_issues, felmeddelande).
 
     Granskningar ändrar aldrig koden; bara auto-fix-passet skickar allow_edits=True (Issue #127)."""
@@ -910,17 +966,20 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
         call = parse_tool_call(full)
         if call and guard.see(call["name"], call["args"]) != "stop":
             if call["name"] == "create_issue":
-                args = dict(call.get("args") or {})
-                title = args.get("title") or args.get("titel") or ""
-                desc = args.get("description") or args.get("desc") or ""
-                labels = args.get("labels") or "security"
-                if issue_sink is not None:
-                    ok, res = issue_sink.create(title, desc, labels=labels)
+                if not allow_issues:
+                    result = "ERROR: creating issues is not allowed while fixing"
                 else:
-                    ok, res = _create_repo_issue(title, desc, labels=labels, project_slug=project_slug, provider=provider)
-                if ok:
-                    ctx.issues_created = getattr(ctx, "issues_created", 0) + 1
-                result = ("OK: Skapade issue %s" if ok else "FEL: %s") % res
+                    args = dict(call.get("args") or {})
+                    title = args.get("title") or args.get("titel") or ""
+                    desc = args.get("description") or args.get("desc") or ""
+                    labels = args.get("labels") or "security"
+                    if issue_sink is not None:
+                        ok, res = issue_sink.create(title, desc, labels=labels)
+                    else:
+                        ok, res = _create_repo_issue(title, desc, labels=labels, project_slug=project_slug, provider=provider)
+                    if ok:
+                        ctx.issues_created = getattr(ctx, "issues_created", 0) + 1
+                    result = ("OK: Skapade issue %s" if ok else "FEL: %s") % res
             else:
                 result, _meta = agent_tool_exec(call["name"], call["args"], ctx)
 
@@ -947,7 +1006,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                     pass
 
         msg = strip_edits(full)
-        if msg and not getattr(ctx, "issues_created", 0):
+        if allow_issues and msg and not getattr(ctx, "issues_created", 0):
             findings = extract_findings_from_text(msg)
             for f in findings:
                 if issue_sink is not None:
@@ -971,17 +1030,17 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
 # --------------------------------------------------------------------------
 def _review_skip(name):
     from .codex.workspace import CODE_SKIP_DIRS
-    return name.startswith(".") or name in CODE_SKIP_DIRS
+    return name == ".git" or name in CODE_SKIP_DIRS
 
 
 def _source_weight(path, cap=5000):
-    """Antal filer under en sökväg (1 för en fil), utan vendor- och dolda kataloger."""
+    """Antal filer under en sökväg (1 för en fil), utan vendor- och .git-kataloger (Issue #226)."""
     if os.path.isfile(path):
         return 1
     n = 0
     for dirpath, dirnames, filenames in os.walk(path):
         dirnames[:] = [d for d in dirnames if not _review_skip(d)]
-        n += len([f for f in filenames if not f.startswith(".")])
+        n += len([f for f in filenames if not _review_skip(f)])
         if n >= cap:
             break
     return n
@@ -1033,40 +1092,71 @@ def _partition_repo(root, n):
 
 class _IssueSink:
     """Gemensam issue-skapare för parallella agenter: samma fynd blir bara en issue,
-    och redan öppna issues med samma titel skapas inte igen."""
+    och redan öppna eller stängda issues med samma titel/fil skapas inte igen (Issue #227, #259)."""
 
     def __init__(self, project_slug, provider):
         self.project_slug, self.provider = project_slug, provider
         self.lock = threading.Lock()
         self.count = 0
+        self.disabled = False
         try:
-            existing = _list_repo_issues(project_slug=project_slug, state="opened", provider=provider) or []
-        except Exception:
+            existing = _list_repo_issues(
+                project_slug=project_slug, state="all", provider=provider,
+                max_items=1000, raise_on_error=True
+            ) or []
+        except Exception as e:
+            log.warning("Issue listing failed for %s (%s) – disabling issue creation: %s",
+                        project_slug, provider, e)
+            self.disabled = True
             existing = []
-        self.titles = [self._norm(i.get("title")) for i in existing if isinstance(i, dict)]
+        self.titles = [
+            (self._norm(i.get("title")), self._extract_paths(i.get("title"), i.get("description") or i.get("body") or ""))
+            for i in existing if isinstance(i, dict)
+        ]
 
     @staticmethod
     def _norm(title):
         import re
-        return re.sub(r"\W+", " ", str(title or "").lower()).strip()
+        stripped = re.sub(r"^\[[a-z]+-[\w]+\]\s*", "", str(title or "").strip(), flags=re.I)
+        return re.sub(r"\W+", " ", stripped.lower()).strip()
 
-    def _seen(self, key):
+    @staticmethod
+    def _extract_paths(title, description=""):
+        import re
+        found = re.findall(r"[\w./-]+\.\w{1,5}", str(title or ""))
+        if not found and description:
+            found = re.findall(r"[\w./-]+\.\w{1,5}", str(description))[:4]
+        return frozenset(p.lower() for p in found)
+
+    def _seen(self, key, paths):
         import difflib
-        return any(key == t or difflib.SequenceMatcher(None, key, t).ratio() >= 0.9 for t in self.titles)
+        for t, t_paths in self.titles:
+            if key == t:
+                return True
+            if paths == t_paths and difflib.SequenceMatcher(None, key, t).ratio() >= 0.9:
+                return True
+        return False
 
     def create(self, title, description="", labels=None):
+        if self.disabled:
+            return False, "issue listing failed – not creating issues"
         key = self._norm(title)
+        paths = self._extract_paths(title, description)
+        entry = (key, paths)
         with self.lock:
-            if not key or self._seen(key):
+            if not key or self._seen(key, paths):
                 return False, "duplicate of an issue already reported"
-            self.titles.append(key)
+            self.titles.append(entry)
         ok, res = _create_repo_issue(title, description, labels=labels, project_slug=self.project_slug,
                                      provider=self.provider)
         with self.lock:
             if ok:
                 self.count += 1
             else:
-                self.titles.remove(key)
+                try:
+                    self.titles.remove(entry)
+                except ValueError:
+                    pass
         return ok, res
 
 
@@ -1131,9 +1221,13 @@ def _run_resolve_findings_pass(project_slug, status_cb=None, base_url=None, prov
     base_branch = gitops.git_current_branch()
     if not base_branch or base_branch == "HEAD":
         return 0, ["Ingen utcheckad gren – auto-fix hoppades över"]
-    rc, base_commit, err = gitops._git(["rev-parse", "HEAD"])
+    # Bygg alltid worktree på origin/<gren>, aldrig på lokala opushade commits i klonen (Issue #218).
+    rc, base_commit, err = gitops._git([
+        "rev-parse", "--verify", "--quiet",
+        "refs/remotes/origin/%s^{commit}" % base_branch
+    ])
     if rc != 0 or not base_commit:
-        return 0, ["Kunde inte läsa HEAD – auto-fix hoppades över: %s" % err]
+        return 0, ["Grenen %s finns inte på origin – auto-fix hoppades över" % base_branch]
 
     # Issue #193: allt sker i en egen worktree från den committade basen. Användarens
     # checkout (osparade ändringar, andra filer) rörs aldrig, och bara agentens
@@ -1245,10 +1339,11 @@ def _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commi
             % (title, ", ".join(labels), desc, agent_guidance)
         )
 
+        branch = None
         try:
             pass_res = _run_single_headless_pass(
                 fix_prompt, chosen_model, project_slug, base_url=base, return_full_text=True,
-                provider=provider, allow_edits=True
+                provider=provider, allow_edits=True, allow_issues=False
             )
             fix_err = pass_res[1]
             resp_text = pass_res[2] if len(pass_res) >= 3 else ""
@@ -1264,9 +1359,10 @@ def _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commi
                         project_slug=project_slug, provider=provider)
                 continue
 
-            branch = "ollama-studio/fix-%s-%d" % (iid, int(time.time()))
+            branch = "ollama-studio/fix-%s-%d-%s" % (iid, int(time.time()), uuid.uuid4().hex[:6])
             rc, _out, err = git("checkout", "-q", "-b", branch)
             if rc != 0:
+                branch = None
                 errors.append("Issue #%s: kunde inte skapa grenen %s: %s" % (iid, branch, err))
                 continue
             ok_commit, commit_err = gitops.git_commit_all(
@@ -1301,9 +1397,11 @@ def _resolve_in_worktree(issues, project_slug, provider, base_branch, base_commi
         except Exception as e:
             errors.append("Issue #%s: %s" % (iid, e))
         finally:
-            # Nästa issue börjar alltid från den rena basen (Issue #127).
+            # Nästa issue börjar alltid från den rena basen, och den lokala fix-grenen städas bort (Issue #127, #228).
             discard_changes()
             git("checkout", "-q", "--detach", base_commit)
+            if branch:
+                git("branch", "-D", branch)
             discard_changes()
 
     return resolved_count, errors
@@ -1446,6 +1544,7 @@ def _execute_job(job_id):
     def on_status(msg):
         _update_job_status(job_id, status=msg)
 
+    claimed = False
     try:
         eff = config.effective_project_target(job["project"])
         target_server = (job.get("prod_server") or "").strip() or eff.get("prod_server", "")
@@ -1466,75 +1565,87 @@ def _execute_job(job_id):
         run_time = job.get("run_time", "")
         next_run = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
 
-        # Claim tidigt så att next_run flyttas fram även om fel inträffar (Issue #39)
+        # Claim tidigt så att next_run flyttas fram även om fel inträffar (Issue #39, #241)
         _update_job_status(job_id, status="Kör granskning…", next_run=next_run)
+        claimed = True
 
         targets = schedule_targets(job)
         if not targets:
             raise RuntimeError("no repositories to audit (check the GitHub/GitLab token)")
         multi = job.get("scope", "single") != "single"
-        review = job.get("run_security", True) or job.get("run_ponytail", True) or \
-            job.get("run_test", True) or job.get("run_resolve", False)
-        ok_count, harness_found, notes = 0, 0, []
+        # Issue #265: döda flaggan run_test styr inte längre granskningen.
+        review = bool(job.get("run_security", True)) or bool(job.get("run_ponytail", True)) or \
+            bool(job.get("run_resolve", False))
+        ok_count, harness_found, notes, failed_notes = 0, 0, [], []
         for idx, (slug, provider) in enumerate(targets, 1):
             prefix = ("[%d/%d] %s: " % (idx, len(targets), slug)) if multi else ""
 
             def on_repo_status(msg, _p=prefix):
                 on_status(_p + msg)
             repo_ok, summary = True, []
+            target_branch = "" if multi else (job.get("branch") or "")
             try:
-                if review:
-                    if multi:
-                        eff_t = config.effective_project_target(slug)
-                        srv, tok, mode = eff_t.get("prod_server", ""), eff_t.get("prod_token", ""), \
-                            eff_t.get("sec_mode", "safe")
-                    else:
-                        srv, tok, mode = target_server, target_token, target_mode
-                    a_ok, a_sum, _sec, _pny = run_headless_audit(
-                        project=slug,
-                        branch="" if multi else job.get("branch", ""),
-                        run_security=job.get("run_security", True),
-                        run_ponytail=job.get("run_ponytail", True),
-                        run_test=job.get("run_test", True),
-                        status_cb=on_repo_status,
-                        prod_server=srv,
-                        prod_token=tok,
-                        sec_mode=mode,
-                        run_resolve=job.get("run_resolve", False),
-                        provider=provider,
-                    )
-                    repo_ok = repo_ok and a_ok
-                    summary.append(a_sum)
-                if job.get("run_harness"):
-                    h_ok, found = _run_harness_scan(slug, provider, job.get("harness_profile", "standard"),
-                                                    bool(job.get("harness_issues")), status_cb=on_repo_status)
-                    harness_found += found
-                    repo_ok = repo_ok and h_ok
-                    summary.append("harness: %d confirmed" % found if h_ok else "harness failed")
+                with _repo_lock(provider, slug):
+                    if review:
+                        if multi:
+                            eff_t = config.effective_project_target(slug)
+                            srv, tok, mode = eff_t.get("prod_server", ""), eff_t.get("prod_token", ""), \
+                                eff_t.get("sec_mode", "safe")
+                        else:
+                            srv, tok, mode = target_server, target_token, target_mode
+                        a_ok, a_sum, _sec, _pny = run_headless_audit(
+                            project=slug,
+                            branch=target_branch,
+                            run_security=job.get("run_security", True),
+                            run_ponytail=job.get("run_ponytail", True),
+                            status_cb=on_repo_status,
+                            prod_server=srv,
+                            prod_token=tok,
+                            sec_mode=mode,
+                            run_resolve=job.get("run_resolve", False),
+                            provider=provider,
+                        )
+                        repo_ok = repo_ok and a_ok
+                        summary.append(a_sum)
+                    if job.get("run_harness"):
+                        h_kw = {"status_cb": on_repo_status}
+                        if target_branch:
+                            h_kw["branch"] = target_branch
+                        h_ok, found = _run_harness_scan(slug, provider, job.get("harness_profile", "standard"),
+                                                        bool(job.get("harness_issues")), **h_kw)
+                        harness_found += found
+                        repo_ok = repo_ok and h_ok
+                        summary.append("harness: %d confirmed" % found if h_ok else "harness failed")
             except Exception as e:
                 repo_ok = False
                 summary.append("error: %s" % e)
                 log.warning("schedule %s: %s failed: %s", job_id, slug, e)
             ok_count += 1 if repo_ok else 0
-            notes.append("%s – %s" % (slug, "; ".join(summary) or "nothing to run"))
+            note_text = "; ".join(summary) or "nothing to run"
+            notes.append("%s – %s" % (slug, note_text))
+            if not repo_ok:
+                failed_notes.append("%s: %s" % (slug, note_text))
         finish_str = time.strftime("%Y-%m-%d %H:%M")
         if multi:
             status_text = "%d/%d repos OK%s (%s)" % (
                 ok_count, len(targets),
                 (", %d confirmed vulnerabilities" % harness_found) if job.get("run_harness") else "", finish_str)
-            if ok_count < len(targets):
-                status_text += " · " + " | ".join(n for n in notes if "error" in n or "failed" in n)[:400]
+            if ok_count < len(targets) and failed_notes:
+                status_text += " · " + " | ".join(failed_notes)[:300]
         else:
             ok = ok_count == 1
             text = "; ".join(notes[0].split(" – ", 1)[1:]) if notes else ""
             status_text = ("%s (%s)" % (text, finish_str)) if ok else ("Fel: %s (%s)" % (text, finish_str))
-        _update_job_status(job_id, status=status_text, last_run=time.time(), next_run=next_run)
+        # Issue #241: skriv inte över next_run igen – claimen satte den redan och användaren kan ha ändrat schemat.
+        _update_job_status(job_id, status=status_text, last_run=time.time())
     except Exception as e:
         finish_str = time.strftime("%Y-%m-%d %H:%M")
-        interval = max(1, job.get("interval_hours", 24)) if isinstance(job, dict) else 24
-        run_time = job.get("run_time", "") if isinstance(job, dict) else ""
-        next_run = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
-        _update_job_status(job_id, status="Oväntat fel: %s (%s)" % (e, finish_str), next_run=next_run)
+        err_kw = {"status": "Oväntat fel: %s (%s)" % (e, finish_str)}
+        if not claimed:
+            interval = max(1, job.get("interval_hours", 24)) if isinstance(job, dict) else 24
+            run_time = job.get("run_time", "") if isinstance(job, dict) else ""
+            err_kw["next_run"] = compute_next_run(interval, run_time, from_time=time.time(), anchor=job.get("next_run"))
+        _update_job_status(job_id, **err_kw)
     finally:
         with _running_lock:
             _running_jobs.discard(job_id)

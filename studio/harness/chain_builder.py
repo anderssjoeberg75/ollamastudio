@@ -153,12 +153,21 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                         seen_refs.add(key)
                         refs.append(ref)
 
+                def _link_conf(c):
+                    import math
+                    try:
+                        v = float((c.get("vvs_validation") or {}).get("calculated_confidence", 0.0))
+                        return v if math.isfinite(v) else 0.0
+                    except (TypeError, ValueError):
+                        return 0.0
+
                 chain_finding = {
                     "id": chain_id,
-                    "title": f"[EXPLOIT CHAIN] {rule['combined_impact']}",
+                    "title": f"[EXPLOIT CHAIN] {rule['combined_impact']} ({src.get('file', 'N/A')} -> {tgt.get('file', 'N/A')})",
                     "severity": cvss["severity"],
                     "cwe": rule["combined_cwe"],
                     "cvss": dict(cvss),
+                    "vvs_validation": {"calculated_confidence": min(_link_conf(src), _link_conf(tgt))},
                     "file": f"{src.get('file', 'N/A')} -> {tgt.get('file', 'N/A')}",
                     "line": src.get("line", 1),
                     "problem": (

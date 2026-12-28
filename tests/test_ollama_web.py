@@ -1850,6 +1850,43 @@ class TestTraining(_DBTest):
         finally:
             job.stop()
 
+    @unittest.skipUnless(os.name == "posix", "POSIX process group test")
+    def test_stop_kills_whole_process_tree(self):
+        """Issue #243: stop() på ett träningsjobb måste döda hela processträdet, inte bara soup."""
+        pidfile = os.path.join(self.tmp, "child.pid")
+        script = (
+            "import os, subprocess, sys, time\n"
+            f"p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({pidfile!r}, 'w').write(str(p.pid))\n"
+            "time.sleep(60)\n"
+        )
+        job, err = w.train_job_start("train", [sys.executable, "-c", script], self.tmp, label="tree")
+        self.assertIsNone(err)
+        deadline = time.time() + 5
+        while not os.path.exists(pidfile) and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(os.path.exists(pidfile), "barnet startade aldrig")
+        child_pid = int(open(pidfile).read().strip())
+        self.assertTrue(job.stop())
+        end_wait = time.time() + 10
+        while job.running() and time.time() < end_wait:
+            time.sleep(0.05)
+        gone = False
+        kill_wait = time.time() + 10
+        while time.time() < kill_wait:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                gone = True
+                break
+            time.sleep(0.1)
+        if not gone:
+            try:
+                os.kill(child_pid, 9)
+            except OSError:
+                pass
+        self.assertTrue(gone, f"barnprocess {child_pid} lever fortfarande efter stop()")
+
     def test_snapshot_since_only_returns_new_lines(self):
         job = self._run_fake()
         first = job.snapshot(0)

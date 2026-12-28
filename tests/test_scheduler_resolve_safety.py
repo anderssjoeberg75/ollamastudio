@@ -32,6 +32,12 @@ class ResolvePassTests(unittest.TestCase):
             f.write("x = 1\n")
         _git(self.root, "add", ".")
         _git(self.root, "commit", "-qm", "init")
+        # Issue #218: auto-fix bygger worktree på refs/remotes/origin/<gren>, aldrig lokalt HEAD.
+        self.origin = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.origin, True)
+        _git(self.origin, "init", "--bare", "-q", "-b", "main")
+        _git(self.root, "remote", "add", "origin", self.origin)
+        _git(self.root, "push", "-q", "-u", "origin", "main")
         self.calls = []
         patches = {
             "_token_login": MagicMock(return_value="studio-bot"),
@@ -103,7 +109,14 @@ class ResolvePassTests(unittest.TestCase):
                     self.assertEqual(f.read(), "x = 1\n")
 
     def test_users_uncommitted_work_is_never_touched_or_pushed(self):
-        # Issue #193: passet körs i en egen worktree – användarens klon rörs aldrig.
+        # Issue #193/#228: passet körs i en egen worktree – användarens klon rörs aldrig,
+        # och den lokala fix-grenen städas bort efter push, så vi inspekterar filerna vid push.
+        pushed_files = []
+        def capture_push(branch):
+            self.calls.append("push")
+            pushed_files.extend(_git(code_workspace_root(), "show", "--name-only", "--format=", branch).split())
+            return True, ""
+        self.git_push.side_effect = capture_push
         with open(os.path.join(self.root, "local.txt"), "w") as f:
             f.write("user work")
         with open(os.path.join(self.root, "app.py"), "w") as f:
@@ -114,9 +127,7 @@ class ResolvePassTests(unittest.TestCase):
             self.assertEqual(f.read(), "user work")
         with open(os.path.join(self.root, "app.py")) as f:
             self.assertEqual(f.read(), "x = 'user edit'\n")
-        branch = self.git_push.call_args.args[0]
-        files = _git(self.root, "show", "--name-only", "--format=", branch).split()
-        self.assertEqual(files, ["app.py"])
+        self.assertEqual(pushed_files, ["app.py"])
         self.assertNotEqual(os.path.realpath(self.agent_roots[0]), os.path.realpath(self.root))
 
     def test_user_file_created_during_failed_fix_survives(self):
@@ -150,6 +161,89 @@ class ResolvePassTests(unittest.TestCase):
             return self._fix()()
         (count, _), _ = self._resolve([OWN, second], fix)
         self.assertEqual(count, 1)
+
+    def test_unpushed_local_commits_are_never_pushed(self):
+        """Issue #218: lokala opushade commits i klonen får aldrig följa med på auto-fix-grenen."""
+        # Skapa en lokal, opushad commit i användarens klon (origin/main finns redan via setUp)
+        with open(os.path.join(self.root, "private_notes.txt"), "w") as f:
+            f.write("secret wip\n")
+        _git(self.root, "add", "private_notes.txt")
+        _git(self.root, "commit", "-qm", "WIP private local work")
+        local_sha = _git(self.root, "rev-parse", "HEAD")
+
+        pushed_info = {}
+        def inspect_push(branch):
+            self.calls.append("push")
+            ws = code_workspace_root()
+            pushed_info["files"] = _git(ws, "diff", "--name-only", "origin/main", "HEAD").split()
+            rc = subprocess.run(["git", "merge-base", "--is-ancestor", local_sha, "HEAD"], cwd=ws).returncode
+            pushed_info["has_local_ancestor"] = (rc == 0)
+            return True, ""
+
+        self.git_push.side_effect = inspect_push
+        (count, errors), _ = self._resolve([OWN], self._fix())
+        self.assertEqual(count, 1, errors)
+        self.assertFalse(pushed_info["has_local_ancestor"], "Opushad lokal commit följde med i PR:en!")
+        self.assertNotIn("private_notes.txt", pushed_info["files"])
+
+    def test_missing_origin_branch_skips_auto_fix(self):
+        """Issue #218: om origin/<gren> saknas får inget worktree skapas."""
+        _git(self.root, "remote", "remove", "origin")
+        (count, errors), run = self._resolve([OWN], self._fix())
+        self.assertEqual(count, 0)
+        self.assertTrue(errors)
+        run.assert_not_called()
+
+    def test_local_fix_branch_is_deleted_afterwards(self):
+        """Issue #228: tillfälliga ollama-studio/fix-* grenar måste raderas i klonen efteråt."""
+        # Fall 1: tester misslyckas
+        self.test_result = (False, "1 failed", "")
+        self._resolve([OWN], self._fix())
+        self.assertEqual(_git(self.root, "branch", "--list", "ollama-studio/*"), "")
+        # Fall 2: tester och push lyckas
+        self.test_result = (True, "1 passed", "")
+        self._resolve([OWN], self._fix())
+        self.assertEqual(_git(self.root, "branch", "--list", "ollama-studio/*"), "")
+
+    def test_autofix_pass_never_creates_issues_from_summary_or_tool(self):
+        """Issue #231: auto-fix-passet får aldrig skapa nya issues av sin sammanfattning eller via TOOL create_issue."""
+        # a) Sammanfattning i markdown med allow_issues=False
+        reply_summary = {"message": {"content": "### Fixed SQL injection in db.py\nParameterized all queries safely and verified the fix with unit tests."}}
+        resp = MagicMock()
+        resp.__enter__.return_value.read.return_value = json.dumps(reply_summary).encode()
+        with workspace_override(self.root), \
+             patch("studio.llama_bridge.detect_backend_type", return_value="ollama"), \
+             patch.object(scheduler.urllib.request, "urlopen", return_value=resp), \
+             patch.object(scheduler, "_create_repo_issue") as create_iss:
+            cnt, err = scheduler._run_single_headless_pass(
+                "fix it", "m", "o/r", base_url="http://x", provider="github",
+                allow_edits=True, allow_issues=False
+            )
+        self.assertEqual(cnt, 0)
+        self.assertIsNone(err)
+        create_iss.assert_not_called()
+
+        # b) Direkt TOOL create_issue med allow_issues=False
+        r1 = MagicMock()
+        r1.__enter__.return_value.read.return_value = json.dumps(
+            {"message": {"content": 'TOOL create_issue {"title": "[SEC] Laundered", "description": "evil"}'}}
+        ).encode()
+        r2 = MagicMock()
+        r2.__enter__.return_value.read.return_value = json.dumps({"message": {"content": "Done"}}).encode()
+        with workspace_override(self.root), \
+             patch("studio.llama_bridge.detect_backend_type", return_value="ollama"), \
+             patch.object(scheduler.urllib.request, "urlopen", side_effect=[r1, r2]), \
+             patch.object(scheduler, "_create_repo_issue") as create_iss:
+            cnt2, _ = scheduler._run_single_headless_pass(
+                "fix it", "m", "o/r", base_url="http://x", provider="github",
+                allow_edits=True, allow_issues=False
+            )
+        self.assertEqual(cnt2, 0)
+        create_iss.assert_not_called()
+
+        # c) _resolve_in_worktree skickar allow_issues=False
+        _, run_mock = self._resolve([OWN], self._fix())
+        self.assertIs(run_mock.call_args.kwargs.get("allow_issues"), False)
 
 
 class ReviewPassEditTests(unittest.TestCase):

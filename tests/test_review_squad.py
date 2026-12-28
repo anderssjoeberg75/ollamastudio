@@ -42,6 +42,23 @@ class PartitionTests(unittest.TestCase):
         parts = scheduler._partition_repo(root, 4)
         self.assertEqual(parts, [["app"]])
 
+    def test_dotfiles_and_ci_config_are_assigned_to_some_agent(self):
+        """Issue #226: dolda konfigurationsfiler som .github, .gitlab-ci.yml och .env* ska granskas."""
+        root = tempfile.mkdtemp()
+        _tree(root, {"src": 2, ".git": 3, "node_modules/pkg": 5})
+        os.makedirs(os.path.join(root, ".github", "workflows"), exist_ok=True)
+        for rel in (".github/workflows/ci.yml", ".gitlab-ci.yml", ".env.production", ".htaccess"):
+            with open(os.path.join(root, rel), "w", encoding="utf-8") as f:
+                f.write("x\n")
+        parts = scheduler._partition_repo(root, 4)
+        flat = {p for part in parts for p in part}
+        self.assertIn(".github", flat)
+        self.assertIn(".gitlab-ci.yml", flat)
+        self.assertIn(".env.production", flat)
+        self.assertIn(".htaccess", flat)
+        self.assertNotIn(".git", flat)
+        self.assertNotIn("node_modules", flat)
+
 
 class ReviewSquadTests(unittest.TestCase):
     def setUp(self):
@@ -94,6 +111,47 @@ class ReviewSquadTests(unittest.TestCase):
             count, _ = scheduler._run_review_squad("AUDIT", "m", "o/r", provider="github")
         self.assertEqual(self.created, [])
         self.assertEqual(count, 0)
+
+    def test_same_kind_of_finding_in_different_files_is_not_a_duplicate(self):
+        """Issue #227: fynd i olika filer får inte kastas som dubbletter pga ≥0.9 titellikhet."""
+        sink = scheduler._IssueSink("o/r", "github")
+        ok1, _ = sink.create("[SEC-1] Missing input validation in api/users.py", "desc 1")
+        ok2, _ = sink.create("[SEC-2] Missing input validation in api/items.py", "desc 2")
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertEqual(len(self.created), 2)
+
+    def test_identical_title_is_still_deduplicated(self):
+        """Issue #227: identiska fynd i samma fil ska fortfarande dedupliceras."""
+        sink = scheduler._IssueSink("o/r", "github")
+        ok1, _ = sink.create("[SEC-1] SQL injection in api/users.py", "desc 1")
+        ok2, _ = sink.create("[SEC-2] SQL injection in api/users.py", "desc 2")
+        self.assertTrue(ok1)
+        self.assertFalse(ok2)
+        self.assertEqual(len(self.created), 1)
+
+    def test_sink_refuses_to_create_when_listing_fails(self):
+        """Issue #259: misslyckas issue-listningen får _IssueSink aldrig publicera nya issues."""
+        with patch.object(scheduler, "_list_repo_issues", side_effect=RuntimeError("HTTP 403")):
+            sink = scheduler._IssueSink("o/r", "github")
+            ok, msg = sink.create("[SEC-1] SQL injection in db.py", "desc")
+        self.assertFalse(ok)
+        self.assertEqual(self.created, [])
+        self.assertIn("failed", msg.lower())
+
+    def test_sink_checks_closed_issues_too(self):
+        """Issue #259: _IssueSink ska lista state='all' så stängda fynd inte skapas om."""
+        calls = []
+        with patch.object(scheduler, "_list_repo_issues",
+                          side_effect=lambda **kw: calls.append(kw) or [
+                              {"title": "[SEC-1] SQL injection in db.py", "state": "closed"}
+                          ]):
+            sink = scheduler._IssueSink("o/r", "github")
+            ok, _ = sink.create("[SEC-1] SQL injection in db.py", "desc")
+        self.assertFalse(ok)
+        self.assertEqual(self.created, [])
+        self.assertEqual(calls[0].get("state"), "all")
+        self.assertTrue(calls[0].get("raise_on_error"))
 
     def test_agent_errors_are_collected(self):
         def fake_pass(prompt, model, project, base_url=None, provider="", issue_sink=None, **kw):

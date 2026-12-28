@@ -1557,6 +1557,7 @@ async function sendChat(){
       throw new Error(errDetail);
     }
     const reader = r.body.getReader(); const dec = new TextDecoder(); let buf='';
+    let gotDone = false, gotErr = false;
     while(true){
       const {done, value} = await reader.read();
       if(done) break;
@@ -1585,6 +1586,7 @@ async function sendChat(){
             if(chatMessages === myMsgs) box.scrollTop = box.scrollHeight;
           }
         if(msg.done){
+          gotDone = true;
           let tokenCount = msg.eval_count;
           if(!tokenCount && target && target.content){
             tokenCount = Math.round(target.content.length / 3.8);
@@ -1599,16 +1601,20 @@ async function sendChat(){
             addCumulativeTokens(tokenCount);
           }
         }
-        if(msg.error){ target.content += '\n[Error: '+msg.error+']'; }
+        if(msg.error){ gotErr = true; target.content += '\n[Error: '+msg.error+']'; }
       }catch(e){}
     }
+  }
+  if(!gotDone && !gotErr){
+    gotErr = true;
+    target.content += '\n[Error: stream interrupted]';
   }
   if(!target.content) target.content = '(no response)';
   if(chatMessages === myMsgs){
     renderChat();
     autoPreviewGeneratedCode(target.content);
   }
-  if(memory) memWrite(text, target.content);
+  if(memory && !gotErr) memWrite(text, target.content);
   }catch(e){
     if(e.name === 'AbortError') target.content += '  [cancelled]';
     else { target.content = '[Error: '+e.message+']'; toast('Chat failed', true); }
@@ -2717,7 +2723,7 @@ function renderPlan(items){
 }
 /* En ändring som agenten redan skrivit (auto_edit / fria händer) – med Ångra.
    I lokalt mappläge sparas det gamla innehållet i webbläsaren i stället för på servern. */
-const localUndo = new Map();     // sökväg -> innehåll före ändringen (null = fanns inte)
+const localUndo = new Map();     // sökväg -> {dir, before} (null = fanns inte, Issue #261)
 function renderApplied(ev){
   const id = 'appl'+(codeEditSeq++);
   const node = codeAppend(
@@ -2727,7 +2733,7 @@ function renderApplied(ev){
     + '<span class="state">✓ Written</span></div>'
     + '<pre class="code-diff">'+diffToHtml(ev.diff||'')+'</pre></div>');
   const local = !!ev.local;
-  if(local && ev.before !== undefined) localUndo.set(ev.path, ev.created ? null : ev.before);
+  if(local && ev.before !== undefined) localUndo.set(ev.path, {dir: localDir, before: ev.created ? null : ev.before});
   const btn = node.querySelector('.acts2 button');
   if(btn) btn.onclick = ()=> local ? undoLocal(ev.path, node) : undoFile(ev.path, node);
   if(!local) noteWrite(ev.path);
@@ -2735,7 +2741,14 @@ function renderApplied(ev){
 }
 async function undoLocal(path, node){
   if(!localUndo.has(path)){ toast('Nothing to undo for '+path, true); return; }
-  const before = localUndo.get(path);
+  const entry = localUndo.get(path);
+  const entryDir = entry && typeof entry === 'object' ? entry.dir : null;
+  const before = entry && typeof entry === 'object' ? entry.before : entry;
+  const sameDir = !!(localDir && entryDir && (entryDir === localDir || (entryDir.isSameEntry && await entryDir.isSameEntry(localDir))));
+  if(!sameDir){
+    toast('Cannot undo '+path+': local folder has changed', true);
+    return;
+  }
   try{
     if(before === null){
       // Filen fanns inte innan – töm den (webbläsaren får inte radera filer utan vidare).
@@ -3147,12 +3160,14 @@ async function pickLocalDir(){
   if(!FS_OK){ toast('Your browser does not support local folders — use Chrome or Edge', true); return; }
   try{ localDir = await window.showDirectoryPicker(); }
   catch(e){ return; }   // användaren avbröt
+  localAlways.clear();
+  localUndo.clear();
   localDirName = localDir.name;
   try{ if(localDir.requestPermission) await localDir.requestPermission({mode:'readwrite'}); }catch(e){}
   toast('Local folder opened: '+localDirName);
   updateCodeView(); loadLocalTree();
 }
-function closeLocalDir(){ localDir=null; localDirName=''; updateCodeView(); }
+function closeLocalDir(){ localDir=null; localDirName=''; localAlways.clear(); localUndo.clear(); updateCodeView(); }
 
 async function fsSubdir(path){
   let dir = localDir;
@@ -3166,16 +3181,30 @@ async function fsGetFile(path, create){
   return await dir.getFileHandle(parts[parts.length-1], {create});
 }
 async function fsRead(path){ const fh=await fsGetFile(path,false); const f=await fh.getFile(); return await f.text(); }
-// Samma spärr som serverns _ws_guard_write: aldrig i .git/, och aldrig bare-repo-filer
-// i roten av en mapp utan .git – annars kan modellen plantera hooks/config (Issue #187).
+// Samma spärr som serverns _ws_guard_write: aldrig i .git/, aldrig HEAD på något djup,
+// och aldrig bare-repo-filer i roten utan .git eller i en mapp som redan har HEAD (Issue #187, #260).
 const LOCAL_BARE_GIT = ['head', 'config', 'packed-refs', 'objects', 'refs'];
 async function localWriteBlocked(path){
-  const parts = String(path || '').split(/[\\/]+/).filter(Boolean)
-    .map(p => p.toLowerCase().replace(/[. ]+$/, ''));
+  const rawParts = String(path || '').split(/[\\/]+/).filter(p => p && p !== '.');
+  const parts = rawParts.map(p => p.toLowerCase().replace(/[. ]+$/, ''));
   if(parts.includes('.git')) return true;
+  if(parts.length && parts[parts.length - 1] === 'head') return true;
   if(parts.length && LOCAL_BARE_GIT.includes(parts[0])){
-    try{ await localDir.getDirectoryHandle('.git'); return false; }
+    try{ await localDir.getDirectoryHandle('.git'); }
     catch(e){ return true; }
+  }
+  for(let i = 0; i < parts.length; i++){
+    if(!LOCAL_BARE_GIT.includes(parts[i])) continue;
+    let dir = localDir;
+    let ok = true;
+    for(let j = 0; j < i; j++){
+      try{ dir = await dir.getDirectoryHandle(rawParts[j]); }
+      catch(e){ ok = false; break; }
+    }
+    if(ok){
+      try{ await dir.getFileHandle('HEAD'); return true; }
+      catch(e){}
+    }
   }
   return false;
 }
@@ -3238,19 +3267,22 @@ function parseToolJs(text){
     if(args && typeof args==='object') return {name, args};
     if(name==='git_status' || name==='tree') return {name, args:{}};
   }
-  let i = text.indexOf('{');
-  while(i>=0){
-    const [obj, nxt] = jsonObjectAt(text, i);
-    if(obj && typeof obj==='object'){
-      const name = obj.tool || obj.name || obj.verktyg;
-      if(TOOL_NAMES.has(name)){
-        const args = (obj.args && typeof obj.args==='object') ? obj.args
-          : Object.fromEntries(Object.entries(obj).filter(([k])=>!['tool','name','verktyg'].includes(k)));
+  // Bare JSON is a tool call only when it is the complete response (Issue #237, matches Python).
+  let cand = text.trim();
+  const fence = cand.match(/^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i);
+  if(fence) cand = fence[1].trim();
+  try{
+    const obj = JSON.parse(cand);
+    if(obj && typeof obj==='object' && !Array.isArray(obj)){
+      const name = obj.tool;
+      if(typeof name==='string' && TOOL_NAMES.has(name)){
+        const args = (obj.args && typeof obj.args==='object' && !Array.isArray(obj.args))
+          ? obj.args
+          : Object.fromEntries(Object.entries(obj).filter(([k])=>k!=='tool'));
         return {name, args};
       }
     }
-    i = text.indexOf('{', Math.max(nxt, i+1));
-  }
+  }catch(e){}
   return null;
 }
 function parseEditsJs(text){
@@ -3358,6 +3390,7 @@ async function execToolLocal(call){
   }catch(e){ return 'ERROR: '+(e.message||e); }
 }
 async function runAgentLocal(model){
+  localAlways.clear();
   let convo = [{role:'system', content: agentLocalSys()}].concat(codeMessages);
   let assistantFull='';
   const maxSteps = Math.max(1, Math.min(100, cfg.code_steps || 25));
@@ -3382,7 +3415,7 @@ async function runAgentLocal(model){
     if(think) think.remove();
     for(const ed of parseEditsJs(full)){
       let cur=''; try{ cur = await fsRead(ed.path); }catch(e){}
-      renderEdit({path:ed.path, content:ed.content, local:true, isNew: cur==='', old: cur});
+      renderEdit({path:ed.path, content:ed.content, local:true, dir: localDir, isNew: cur==='', old: cur});
     }
     const msg = stripEditsJs(full);
     if(msg) codeAppend('<div class="code-msg">'+mdToHtml(msg)+'</div>');
@@ -3395,6 +3428,14 @@ async function runAgentLocal(model){
 }
 async function applyEditLocal(id){
   const node=document.getElementById(id); if(!node||!node._edit) return;
+  const edDir = node._edit.dir;
+  if(edDir){
+    const sameDir = !!(localDir && (edDir === localDir || (edDir.isSameEntry && await edDir.isSameEntry(localDir))));
+    if(!sameDir){
+      toast('Cannot write '+node._edit.path+': local folder has changed', true);
+      return;
+    }
+  }
   try{
     await fsWrite(node._edit.path, node._edit.content);
     node.classList.add('done');

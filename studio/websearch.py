@@ -474,11 +474,32 @@ def fetch_page_text(url, timeout=PAGE_FETCH_TIMEOUT, cap=PAGE_RAW_CAP):
             "User-Agent": "Mozilla/5.0 (compatible; OllamaStudio/1.0)",
             "Accept": "text/html,text/plain;q=0.9",
             "Accept-Language": "sv,en;q=0.8"})
+        deadline = time.monotonic() + timeout
         with opener.open(req, timeout=timeout) as resp:
             ctype = (resp.headers.get("Content-Type") or "").lower()
             if "html" not in ctype and "text/plain" not in ctype:
                 return ""
-            raw = resp.read(PAGE_DOWNLOAD_CAP)
+            chunks, total = [], 0
+            read_fn = getattr(resp, "read1", resp.read)
+            sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+            while total < PAGE_DOWNLOAD_CAP:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                if sock is not None:
+                    try:
+                        sock.settimeout(max(0.05, rem))
+                    except OSError:
+                        pass
+                try:
+                    chunk = read_fn(min(16384, PAGE_DOWNLOAD_CAP - total))
+                except socket.timeout:
+                    break
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            raw = b"".join(chunks)
         charset = "utf-8"
         m = re.search(r"charset=([\w-]+)", ctype)
         if m:

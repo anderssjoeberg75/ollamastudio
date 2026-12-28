@@ -235,20 +235,27 @@ class IssueFixerRunner(threading.Thread):
             self.progress = 45
             self._log(f"Target source file identified: {target_file or 'Multiple / General'}")
 
-            # 4. Läs källkod
+            # 4. Läs källkod (strikt UTF-8 + bevara radslut, Issue #272)
             file_content = ""
             original_code = ""
-            too_large = False
+            original_all_crlf = False
+            skip_patch = False
             if full_path and os.path.isfile(full_path):
                 # Hela filen – modellen skriver om hela filen, så en trunkerad läsning
                 # skulle radera allt efter gränsen (Issue #195).
-                with open(full_path, "r", encoding="utf-8", errors="replace") as fh:
-                    file_content = fh.read()
-                original_code = file_content
-                if len(file_content) > MAX_PATCH_CHARS:
-                    too_large = True
-                    self._log(f"{target_file} is too large for a whole-file patch "
-                              f"({len(file_content)} > {MAX_PATCH_CHARS} chars) – no patch applied.")
+                from .workspace import _read_text_strict
+                try:
+                    _raw, file_content = _read_text_strict(full_path)
+                except ValueError as e:
+                    skip_patch = True
+                    self._log(f"{target_file}: {e} – no patch applied.")
+                else:
+                    original_code = file_content
+                    original_all_crlf = ("\r\n" in file_content) and (file_content.count("\r\n") == file_content.count("\n"))
+                    if len(file_content) > MAX_PATCH_CHARS:
+                        skip_patch = True
+                        self._log(f"{target_file} is too large for a whole-file patch "
+                                  f"({len(file_content)} > {MAX_PATCH_CHARS} chars) – no patch applied.")
 
             # 5. Fråga OmniRoute / LLM om minimal och säker patch
             self._log("Consulting AI model (auto/best-coding via OmniRoute) for verified fix patch...")
@@ -264,7 +271,7 @@ class IssueFixerRunner(threading.Thread):
 
             updated_code = ""
             try:
-                if too_large:
+                if skip_patch:
                     raise _SkipPatch()
                 raw_text = _ask_model(prompt)
                 tok_count = getattr(_ask_model, "last_usage", 0) or (len(prompt) + 2000) // 4
@@ -286,12 +293,14 @@ class IssueFixerRunner(threading.Thread):
 
             patched = False
             if full_path and updated_code and len(updated_code) > 20:
-                # Kontrollera igen och skriv med O_NOFOLLOW
+                if original_all_crlf:
+                    updated_code = updated_code.replace("\r\n", "\n").replace("\n", "\r\n")
+                # Kontrollera igen och skriv med O_NOFOLLOW och bevarade radslut
                 safe_write = _safe_repo_path(repo_dir, target_file)
                 if safe_write:
                     flags = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
                     fd = os.open(safe_write, flags)
-                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
                         fh.write(updated_code)
                     patched = updated_code != original_code
                     self._log(f"Patch applied to {target_file} ({len(updated_code)} bytes).")

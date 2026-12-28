@@ -253,8 +253,9 @@ def run_command(cmd, force=False):
                               output_cap=CODE_RUN_OUTPUT_CAP, allowed_root=root)
 
     try:
-        # Egen processgrupp: en timeout dödar hela processträdet (Issue #199).
-        p = run_killable(toks, cwd=root, timeout=code_run_timeout(), env=env)
+        # Egen processgrupp + begränsad utdatabuffert (Issue #199, #222).
+        p = run_killable(toks, cwd=root, timeout=code_run_timeout(), env=env,
+                         output_cap=CODE_RUN_OUTPUT_CAP * 4)
     except subprocess.TimeoutExpired:
         return False, "The command was aborted (timeout after %ds)" % code_run_timeout()
     except FileNotFoundError:

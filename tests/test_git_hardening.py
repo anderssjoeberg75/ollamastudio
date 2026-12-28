@@ -107,7 +107,7 @@ class SandboxGitMountTests(unittest.TestCase):
             os.mkdir(os.path.join(root, ".git"))
             with patch.object(sandbox, "docker_available", return_value=True), \
                     patch.object(sandbox, "setting_bool", return_value=False), \
-                    patch.object(sandbox.subprocess, "run") as run:
+                    patch.object(sandbox, "run_killable") as run:
                 run.return_value = subprocess.CompletedProcess([], 0, "", "")
                 sandbox.run_in_sandbox(["pytest"], cwd=root, allowed_root=root)
             argv = run.call_args.args[0]

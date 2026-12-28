@@ -49,6 +49,8 @@ class TrainRoutes(BaseHandler):
 
         if action == "start":
             form = data.get("form") or {}
+            if not isinstance(form, dict):
+                raise ValueError("form måste vara ett objekt")
             errors = TRAIN.validate(form)
             if errors:
                 return self._send_json({"error": errors[0], "errors": errors}, 400)
@@ -76,7 +78,7 @@ class TrainRoutes(BaseHandler):
             return self._send_json({"ok": True, "job": job.snapshot()})
 
         if action == "export":
-            run = TRAIN.safe_name(data.get("run") or "")
+            run = TRAIN.safe_name(_s(data, "run"))
             if not run:
                 return self._send_json({"error": "Ingen körning vald."}, 400)
             binary = soup_binary()
@@ -128,8 +130,8 @@ class TrainRoutes(BaseHandler):
             if not text.strip():
                 raise ValueError("Fyll i minst en rad med både fråga och svar.")
         elif action == "paste":
-            text = data.get("content") or ""
-            if not text.strip():
+            text = data.get("content")
+            if not isinstance(text, str) or not text.strip():
                 raise ValueError("Klistra in minst en rad JSONL.")
         else:
             raise ValueError("okänd åtgärd: %s" % action)

@@ -93,6 +93,25 @@ class TestSecurityTokensAndSql(unittest.TestCase):
             handler.headers = {"Authorization": "Bearer wrong_tok"}
             self.assertFalse(BaseHandler._auth_ok(handler))
 
+    def test_base_handler_auth_ok_non_ascii_and_high_unicode_tokens(self):
+        """Issue #270: UTF-8-bytes (curl/skript) och Latin-1-bytes (fetch) ska båda fungera."""
+        handler = MagicMock()
+        with patch("studio.web.base.TOKEN", "pass€word"):
+            # http.server avkodar inkommande UTF-8-bytes som latin-1
+            utf8_as_latin1 = "pass€word".encode("utf-8").decode("latin-1")
+            handler.headers = {"X-Auth-Token": utf8_as_latin1}
+            self.assertTrue(BaseHandler._auth_ok(handler))
+            handler.headers = {"X-Auth-Token": "wrong"}
+            self.assertFalse(BaseHandler._auth_ok(handler))
+        with patch("studio.web.base.TOKEN", "lösenord"):
+            # Både UTF-8-form (curl) och Latin-1-form (webbläsare) ska godkännas
+            handler.headers = {"X-Auth-Token": "lösenord".encode("utf-8").decode("latin-1")}
+            self.assertTrue(BaseHandler._auth_ok(handler))
+            handler.headers = {"X-Auth-Token": "lösenord"}
+            self.assertTrue(BaseHandler._auth_ok(handler))
+            handler.headers = {"X-Auth-Token": "fel"}
+            self.assertFalse(BaseHandler._auth_ok(handler))
+
     def test_base_handler_csrf_ok(self):
         handler = MagicMock()
         with patch("studio.web.base.TOKEN", ""):

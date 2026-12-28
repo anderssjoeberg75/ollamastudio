@@ -172,6 +172,9 @@ class ModelRoutes(BaseHandler):
                 self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             return False, None                       # webbläsaren avbröt
+        except Exception as e:
+            _log.warning("upstream pull stream failed", exc_info=True)
+            return False, str(e)
         finally:
             try:
                 upstream.close()

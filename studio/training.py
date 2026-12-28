@@ -6,12 +6,14 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 
 from . import sysinfo
+from .codex.proc import kill_tree
 from .config import (TRAIN, soup_binary, train_resolve, train_toggle_on,
                      train_workspace_root, setting_str)
 from studio.logging_util import get_logger as _get_logger
@@ -55,10 +57,14 @@ class TrainJob:
         env.update({"PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb",
                     "COLUMNS": "120"})
         env.update({k: v for k, v in self.env.items() if v})
+        kw = dict(cwd=self.cwd, stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT, env=env, bufsize=0)
+        if os.name == "posix":
+            kw["start_new_session"] = True
+        else:
+            kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
-            self.proc = subprocess.Popen(
-                self.cmd, cwd=self.cwd, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, env=env, bufsize=0)
+            self.proc = subprocess.Popen(self.cmd, **kw)
         except FileNotFoundError:
             self.state, self.error = "fel", "Programmet hittades inte: %s" % self.cmd[0]
             self.ended = time.time()
@@ -72,13 +78,18 @@ class TrainJob:
         return self
 
     def stop(self):
-        """Be processen avsluta snällt, döda den om den inte lyssnar."""
+        """Be hela processgruppen avsluta snällt, döda den om den inte lyssnar (Issue #243)."""
         proc = self.proc
         if not proc or proc.poll() is not None:
             return False
         self.state = "stoppad"
         try:
-            proc.terminate()
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
+        except (ProcessLookupError, PermissionError):
+            pass
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             return False
@@ -91,7 +102,7 @@ class TrainJob:
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             try:
-                proc.kill()
+                kill_tree(proc)
             except Exception:
                 _log.debug("ignored exception", exc_info=True)
                 pass
@@ -127,6 +138,10 @@ class TrainJob:
             _log.debug("ignored exception", exc_info=True)
             pass
         self.returncode = self.proc.wait()
+        try:
+            kill_tree(self.proc)
+        except Exception:
+            _log.debug("ignored exception", exc_info=True)
         self.ended = time.time()
         with self.lock:
             if self.state == "stoppad":

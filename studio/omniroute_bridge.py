@@ -145,15 +145,24 @@ class OmniRouteStream(LlamaServerStream):
 def omniroute_complete(messages, model_tag, opts=None, timeout=300):
     """Icke-strömmande anrop – returnerar assistentens text (för bakgrundsjobb)."""
     chunks = []
+    saw_done = False
     for line in OmniRouteStream(messages, model_tag, opts=opts):
         try:
             obj = json.loads(line.decode("utf-8"))
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             continue
+        if not isinstance(obj, dict):
+            continue
+        if obj.get("error"):
+            raise RuntimeError("OmniRoute: %s" % obj["error"])
+        if obj.get("done"):
+            saw_done = True
         delta = (obj.get("message") or {}).get("content") or ""
         if delta:
             chunks.append(delta)
+    if not saw_done:
+        raise RuntimeError("OmniRoute: strömmen avbröts innan svaret blev klart")
     return "".join(chunks)
 
 

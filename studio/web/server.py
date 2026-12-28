@@ -209,12 +209,13 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 if not target_path or not os.path.isdir(target_path):
                     return self._send_json({"ok": False, "repo": slug, "cloned": False, "files": [], "root": None})
 
+                from studio.codex.safefs import is_protected
                 out = []
                 for dirpath, dirnames, filenames in os.walk(target_path):
                     dirnames[:] = sorted(d for d in dirnames if d not in CODE_SKIP_DIRS and not os.path.islink(os.path.join(dirpath, d)))
                     for name in sorted(filenames):
                         full = os.path.join(dirpath, name)
-                        if os.path.islink(full):
+                        if os.path.islink(full) or is_protected(full):
                             continue
                         rel = os.path.relpath(full, target_path).replace(os.sep, "/")
                         out.append(rel)
@@ -239,12 +240,16 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 full = _safe_join(target_path, rel)
                 if not full:
                     return self._send_json({"error": "Path traversal prohibited"}, 403)
-                if not os.path.isfile(full):
+                from studio.codex.safefs import is_safe_regular_file, open_regular_text
+                root_real = os.path.realpath(target_path)
+                if not is_safe_regular_file(root_real, full):
                     return self._send_json({"error": "File not found"}, 404)
                 try:
-                    with open(full, "r", encoding="utf-8", errors="replace") as f:
+                    with open_regular_text(root_real, full) as f:
                         content = f.read(250000) # up to 250 KB
                     return self._send_json({"ok": True, "repo": slug, "path": rel, "content": content})
+                except OSError:
+                    return self._send_json({"error": "File not found"}, 404)
                 except Exception as e:
                     return self._send_json({"error": str(e)}, 500)
 
@@ -550,7 +555,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/schedule/jobs":
             try:
                 saved = schedule_save(data if isinstance(data, dict) else {})
-            except ValueError as e:
+            except (ValueError, TypeError, OverflowError) as e:
                 return self._send_json({"ok": False, "error": str(e)}, 400)
             return self._send_json({"ok": True, "job": saved})
 
@@ -601,20 +606,23 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             if provider not in HARNESS_PROVIDERS:
                 return self._send_json({"error": "okänd leverantör: %s" % provider}, 400)
             from studio.harness import start_vulnerability_harness
-            run_id = start_vulnerability_harness(
-                project=proj or "local-workspace",
-                profile=profile,
-                target_dir=target_dir or None,
-                create_issues=create_issues,
-                send_email=send_email,
-                email_to=email_to,
-                use_skills=use_skills,
-                extra_skills=extra_skills,
-                provider=provider,
-                min_confidence=min_confidence,
-                strict_gate=strict_gate,
-                llm_timeout=llm_timeout
-            )
+            try:
+                run_id = start_vulnerability_harness(
+                    project=proj or "local-workspace",
+                    profile=profile,
+                    target_dir=target_dir or None,
+                    create_issues=create_issues,
+                    send_email=send_email,
+                    email_to=email_to,
+                    use_skills=use_skills,
+                    extra_skills=extra_skills,
+                    provider=provider,
+                    min_confidence=min_confidence,
+                    strict_gate=strict_gate,
+                    llm_timeout=llm_timeout
+                )
+            except (ValueError, TypeError, OverflowError) as e:
+                return self._send_json({"error": str(e)}, 400)
             return self._send_json({"ok": True, "run_id": run_id})
 
         if path == "/api/issue/fix":
@@ -755,7 +763,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/agent/undo":
             if not code_enabled():
                 return self._send_json({"ok": False, "error": "Kodassistenten är av"}, 400)
-            ok, msg = undo_file(data.get("path", ""))
+            ok, msg = undo_file(_s(data, "path"))
             return self._send_json({"ok": ok, "message": msg}, 200 if ok else 400)
 
         if path == "/api/gpu/unload":
@@ -799,11 +807,11 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             if not code_toggle_on():
                 return self._send_json({"ok": False, "error": "Codex är av"}, 400)
             if path == "/api/gitlab/fetch":
-                ok, message, target = gitlab_fetch_repo(data.get("repo", ""),
-                                                        data.get("branch", ""))
+                ok, message, target = gitlab_fetch_repo(_s(data, "repo"),
+                                                        _s(data, "branch"))
             else:
-                ok, message, target = github_fetch_repo(data.get("repo", ""),
-                                                        data.get("branch", ""))
+                ok, message, target = github_fetch_repo(_s(data, "repo"),
+                                                        _s(data, "branch"))
             analysis = ""
             if ok and target:
                 settings_set({"code_workspace": target})   # peka om Codex hit
@@ -821,7 +829,7 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
         if path == "/api/github/remove":
             if not code_toggle_on():
                 return self._send_json({"ok": False, "error": "Codex är av"}, 400)
-            ok, message = remove_local_repo(data.get("repo", ""))
+            ok, message = remove_local_repo(_s(data, "repo"))
             return self._send_json({"ok": ok, "message": message,
                                     "local": local_repos()}, 200 if ok else 400)
 
@@ -831,17 +839,17 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             if not git_is_repo():
                 return self._send_json({"ok": False, "error": "Arbetsytan är inte ett git-repo"}, 400)
             if path == "/api/git/branch":
-                ok, msg = git_create_branch(data.get("name", ""))
+                ok, msg = git_create_branch(_s(data, "name"))
             elif path == "/api/git/commit":
-                ok, msg = git_commit_all(data.get("message", ""))
+                ok, msg = git_commit_all(_s(data, "message"))
             elif path == "/api/git/push":
-                ok, msg = git_push(data.get("branch"))
+                ok, msg = git_push(_s(data, "branch") or None)
             elif path == "/api/gitlab/mr":
-                ok, msg = gitlab_create_mr(data.get("title", ""), data.get("body", ""),
-                                           data.get("base"), data.get("head"))
+                ok, msg = gitlab_create_mr(_s(data, "title"), _s(data, "body"),
+                                           _s(data, "base") or None, _s(data, "head") or None)
             else:  # /api/github/pr
-                ok, msg = github_create_pr(data.get("title", ""), data.get("body", ""),
-                                           data.get("base"), data.get("head"))
+                ok, msg = github_create_pr(_s(data, "title"), _s(data, "body"),
+                                           _s(data, "base") or None, _s(data, "head") or None)
             key = "url" if (ok and path in ("/api/github/pr", "/api/gitlab/mr")) else "message"
             return self._send_json({"ok": ok, key: msg, "status": git_status_info()})
 
@@ -975,6 +983,8 @@ def main():
         print(bar)
     else:
         print(" Åtkomstskydd:   %s" % ("token krävs (OLLAMA_STUDIO_TOKEN)" if TOKEN else "AV (bara denna dator – 127.0.0.1)"))
+    if TOKEN and any(ord(c) > 0xFF for c in TOKEN):
+        _log.warning("OLLAMA_STUDIO_TOKEN innehåller tecken över U+00FF – webbläsare (fetch) kan inte skicka sådana tecken i HTTP-headers; använd ASCII.")
     print(" Inställningar:  %s (redigeras i ⚙ Inställningar i webb-UI:t)" % DB_PATH)
     print(" Webbsök i chatt: %s" % ("PÅ (DuckDuckGo, auto när modellen är osäker)" if websearch_enabled()
                                     else "AV"))
