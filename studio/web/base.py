@@ -103,13 +103,20 @@ class BaseHandler(BaseHTTPRequestHandler):
             auth_header = self.headers.get("Authorization", "")
             if auth_header.lower().startswith("bearer "):
                 client_token = auth_header[7:].strip()
-        # Hantera icke-ASCII-tokens säkert med compare_digest (Issue #37)
+        # Hantera icke-ASCII-tokens säkert med compare_digest (Issue #37, #270):
+        # http.server avkodar headers som Latin-1, så curl/skript ger UTF-8-bytes
+        # medan webbläsarens fetch() ger Latin-1-bytes. Godta båda formerna.
         if not client_token:
             return False
-        return hmac.compare_digest(
-            client_token.encode("utf-8", "surrogateescape"),
-            TOKEN.encode("utf-8")
-        )
+        raw = client_token.encode("latin-1", "replace")
+        cands = [TOKEN.encode("utf-8")]
+        try:
+            lat = TOKEN.encode("latin-1")
+            if lat != cands[0]:
+                cands.append(lat)
+        except UnicodeEncodeError:
+            pass
+        return any(hmac.compare_digest(raw, c) for c in cands)
 
     def _csrf_ok(self):
         """CSRF-skydd: verifierar att tillståndsförändrande POST-anrop inte kommer cross-site (Issue #14).
@@ -200,7 +207,12 @@ class BaseHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _send_json(self, obj, status=200):
-        body = json.dumps(obj).encode("utf-8")
+        try:
+            body = json.dumps(obj, allow_nan=False).encode("utf-8")
+        except ValueError:
+            _log.error("non-finite JSON value in response", exc_info=True)
+            status = 500
+            body = b'{"error": "internal error"}'
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -269,6 +281,12 @@ class BaseHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             # Webbläsaren avbröt – sluta strömma
             pass
+        except Exception as e:
+            _log.warning("upstream stream failed", exc_info=True)
+            try:
+                self._emit({"error": "Uppströmsfel: %s" % e})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
         finally:
             try:
                 upstream.close()

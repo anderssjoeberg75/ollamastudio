@@ -1,4 +1,5 @@
 """Tester för studio.omniroute_bridge mot en lokal, falsk OpenAI-kompatibel server."""
+import http.server
 import json
 import threading
 import unittest
@@ -6,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from studio import omniroute_bridge as ob
+from studio import scheduler
 
 API_KEY = "sk-test-123"
 
@@ -144,6 +146,90 @@ class TestOmniRouteBridge(unittest.TestCase):
         res = ob.omniroute_ping()
         self.assertTrue(res["ok"])
         self.assertEqual(res["model"], "cc/claude-sonnet")
+
+
+class _FakeOmniRouteErrorHandler(http.server.BaseHTTPRequestHandler):
+    mode = "error_429"
+
+    def do_GET(self):
+        if self.path.endswith("/models"):
+            body = json.dumps({"data": [{"id": "openai/gpt-x"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        if length:
+            self.rfile.read(length)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        if self.mode == "error_429":
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"Partial findi"}}]}\n\n')
+            self.wfile.write(b'data: {"error":{"message":"429 rate limit exceeded"}}\n\n')
+        elif self.mode == "truncated":
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"Halfway"}}]}\n\n')
+        elif self.mode == "ok":
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"pong"}}]}\n\n')
+            self.wfile.write(b'data: [DONE]\n\n')
+        self.wfile.flush()
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+class OmniRouteStreamErrorTests(unittest.TestCase):
+    """OmniRoute SSE-fel och trunkerade strömmar får inte sväljas tyst (Issue #258)."""
+
+    def setUp(self):
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _FakeOmniRouteErrorHandler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.port}/v1"
+
+    def test_omniroute_complete_raises_on_in_stream_error(self):
+        _FakeOmniRouteErrorHandler.mode = "error_429"
+        with patch.object(ob, "api_base", return_value=self.base), \
+             patch.object(ob, "setting_str", return_value=""):
+            with self.assertRaises(RuntimeError) as ctx:
+                ob.omniroute_complete([{"role": "user", "content": "hi"}], "omniroute:openai/gpt-x")
+        self.assertIn("429", str(ctx.exception))
+
+    def test_omniroute_complete_raises_on_truncated_stream_without_done(self):
+        _FakeOmniRouteErrorHandler.mode = "truncated"
+        with patch.object(ob, "api_base", return_value=self.base), \
+             patch.object(ob, "setting_str", return_value=""):
+            with self.assertRaises(RuntimeError):
+                ob.omniroute_complete([{"role": "user", "content": "hi"}], "omniroute:openai/gpt-x")
+
+    def test_omniroute_ping_returns_ok_false_on_in_stream_error(self):
+        _FakeOmniRouteErrorHandler.mode = "error_429"
+        with patch.object(ob, "api_base", return_value=self.base), \
+             patch.object(ob, "setting_str", return_value=""), \
+             patch.object(ob, "omniroute_enabled", return_value=True):
+            res = ob.omniroute_ping()
+        self.assertFalse(res["ok"])
+        self.assertIn("429", res.get("error") or res.get("message") or "")
+
+    def test_scheduler_single_headless_pass_reports_omniroute_stream_error(self):
+        _FakeOmniRouteErrorHandler.mode = "error_429"
+        with patch.object(ob, "api_base", return_value=self.base), \
+             patch.object(ob, "setting_str", return_value=""), \
+             patch("studio.scheduler.agent_system_prompt", return_value="sys"), \
+             patch("studio.scheduler._list_repo_issues", return_value=[]):
+            created, err = scheduler._run_single_headless_pass(
+                "audit", "omniroute:openai/gpt-x", "o/r", base_url="http://localhost:11434", provider="github"
+            )
+        self.assertEqual(created, 0)
+        self.assertTrue(err and "429" in err, f"Förväntade 429-fel men fick: {err!r}")
 
 
 if __name__ == "__main__":

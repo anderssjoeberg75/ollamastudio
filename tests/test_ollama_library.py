@@ -74,6 +74,39 @@ class LibraryEndpointDataTests(unittest.TestCase):
         with patch.object(models, "_fetch_library_html", return_value="<html>nothing</html>"):
             self.assertEqual(models.ollama_library_all()["source"], "builtin")
 
+    def test_stale_cache_served_when_refresh_fails(self):
+        """Issue #244: vid tillfälligt nätfel efter utgången TTL ska gammal cache visas med stale=True."""
+        now = [1000.0]
+        with patch.object(models.time, "time", side_effect=lambda: now[0]):
+            with patch.object(models, "_fetch_library_html", return_value=sample()):
+                first = models.ollama_library_all()
+            self.assertEqual(first["source"], "ollama.com")
+            now[0] += models.FULL_LIBRARY_TTL + 60
+            with patch.object(models, "_fetch_library_html", side_effect=OSError("offline")):
+                second = models.ollama_library_all()
+        self.assertEqual(second["source"], "ollama.com")
+        self.assertTrue(second.get("stale"))
+        self.assertEqual(len(second["models"]), len(first["models"]))
+
+    def test_offline_failure_is_cached_briefly(self):
+        """Issue #244: upprepade anrop utan nät ska cachas kort så vi inte hamrar timeout varje gång."""
+        with patch.object(models, "_fetch_library_html", side_effect=OSError("offline")) as fetch:
+            for _ in range(5):
+                r = models.ollama_library_all()
+                self.assertEqual(r["source"], "builtin")
+        self.assertEqual(fetch.call_count, 1)
+
+    def test_malformed_pull_count_does_not_break_page(self):
+        """Issue #244: trasiga pulls-värden som '1.2.3' eller '.' får inte krascha parse_library_page."""
+        html = (
+            '<li><a href="/library/good">good</a><span>1.2.3</span><span>Pulls</span></li>'
+            '<li><a href="/library/other">other</a><span>.</span><span>Pulls</span></li>'
+        )
+        got = {m["name"]: m for m in models.parse_library_page(html)}
+        self.assertEqual(set(got), {"good", "other"})
+        self.assertEqual(got["good"]["pulls"], 0)
+        self.assertEqual(got["other"]["pulls"], 0)
+
     def test_route(self):
         import io
         from unittest.mock import MagicMock

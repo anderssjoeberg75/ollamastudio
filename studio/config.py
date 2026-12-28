@@ -288,14 +288,53 @@ def setting_str(key):
     return (setting_raw(key) or "").strip()
 
 
+_SECRET_BOUND_URLS = {
+    "gitlab_url": "gitlab_token",
+    "mem0_base_url": "mem0_api_key",
+    "sec_target_url": "sec_target_token",
+    "omniroute_url": "omniroute_api_key",       # Issue #190
+}
+_URL_FOR_SECRET = {v: k for k, v in _SECRET_BOUND_URLS.items()}
+_SMTP_ORIGIN_KEYS = ("smtp_host", "smtp_port", "smtp_tls")
+
+
 def _credential_origin(value):
-    """Identify the scheme, host and port to which a credential is bound."""
+    """Identify the scheme, host and port to which a credential is bound (Issue #217)."""
+    raw = (value or "").strip()
+    if not raw:
+        return ("", "", None)
     try:
-        parsed = urllib.parse.urlsplit((value or "").strip())
+        parsed = urllib.parse.urlsplit(raw)
+        if not parsed.netloc:
+            parsed = urllib.parse.urlsplit("//" + raw)
         scheme = parsed.scheme.lower()
         return scheme, (parsed.hostname or "").lower(), parsed.port or {"http": 80, "https": 443}.get(scheme)
     except ValueError:
         return None
+
+
+def _smtp_origin(src):
+    try:
+        port = int(str(src("smtp_port") or "25").strip())
+    except ValueError:
+        port = -1
+    return ((str(src("smtp_host") or "")).strip().lower(), port, _truthy(src("smtp_tls")))
+
+
+def _env_origin_for(secret_key):
+    """Origin som miljövariabelns hemlighet hör till (Issue #217)."""
+    if secret_key == "smtp_pass":
+        def _env_or_def(k):
+            env, default, _typ, _sec = SETTINGS_SPEC[k]
+            v = os.environ.get(env)
+            return v if v is not None else default
+        return _smtp_origin(_env_or_def)
+    url_key = _URL_FOR_SECRET.get(secret_key)
+    if not url_key:
+        return None
+    env, default, _typ, _sec = SETTINGS_SPEC[url_key]
+    val = os.environ.get(env)
+    return _credential_origin(val if val is not None else default)
 
 
 def settings_set(values):
@@ -304,31 +343,17 @@ def settings_set(values):
     to_set, to_del = {}, []
     updates = dict(values or {})
 
-    # Issue #30: Rensa token om bunden URL ändras till en annan värd
-    secret_bound_urls = {
-        "gitlab_url": "gitlab_token",
-        "mem0_base_url": "mem0_api_key",
-        "sec_target_url": "sec_target_token",
-        "omniroute_url": "omniroute_api_key",       # Issue #190
-    }
     forced_clear = set()
     # SMTP har ingen URL – lösenordet hör till (värd, port, TLS). Byts något, eller
     # nedgraderas TLS, följer lösenordet inte med utan ett nytt (Issue #190).
-    smtp_keys = ("smtp_host", "smtp_port", "smtp_tls")
-    if any(k in updates for k in smtp_keys):
-        def _smtp_origin(src):
-            try:
-                port = int(str(src("smtp_port") or "25").strip())
-            except ValueError:
-                port = -1
-            return ((str(src("smtp_host") or "")).strip().lower(), port, _truthy(src("smtp_tls")))
+    if any(k in updates for k in _SMTP_ORIGIN_KEYS):
         old = _smtp_origin(setting_str)
         new = _smtp_origin(lambda k: updates[k] if k in updates else setting_str(k))
         supplied = updates.get("smtp_pass")
         if old != new and not (isinstance(supplied, str) and supplied.strip()):
             to_set["smtp_pass"] = ""
             forced_clear.add("smtp_pass")
-    for url_key, secret_key in secret_bound_urls.items():
+    for url_key, secret_key in _SECRET_BOUND_URLS.items():
         if url_key in updates:
             old_origin = _credential_origin(setting_str(url_key))
             new_origin = _credential_origin(str(updates[url_key] or ""))
@@ -346,7 +371,24 @@ def settings_set(values):
             if key in forced_clear:
                 continue
             if val is None:
-                to_del.append(key)              # rensa
+                # Issue #217: Radera bara DB-raden (så env återställs) om effektiv origin
+                # fortfarande stämmer med miljöns origin; annars maskera med tom sträng.
+                if key == "smtp_pass":
+                    eff = _smtp_origin(lambda k: updates[k] if k in updates else setting_str(k))
+                    if eff != _env_origin_for("smtp_pass"):
+                        to_set[key] = ""
+                    else:
+                        to_del.append(key)
+                elif key in _URL_FOR_SECRET:
+                    url_key = _URL_FOR_SECRET[key]
+                    eff_url = updates[url_key] if url_key in updates else setting_str(url_key)
+                    eff_origin = _credential_origin("" if eff_url is None else str(eff_url))
+                    if eff_origin is None or eff_origin != _env_origin_for(key):
+                        to_set[key] = ""
+                    else:
+                        to_del.append(key)
+                else:
+                    to_del.append(key)              # rensa
             elif isinstance(val, str) and val.strip():
                 to_set[key] = val.strip()       # ny hemlighet
             # tom sträng => lämna orörd

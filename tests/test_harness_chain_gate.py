@@ -38,6 +38,46 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(cv["score"], base_score(cv["vector"])["score"])
         self.assertEqual(cv["severity"], chains[0]["severity"])
 
+    def test_distinct_chains_get_distinct_titles_and_both_create_issues(self):
+        """Issue #264: två kedjor av samma regel i olika filpar måste få skilda titlar."""
+        findings = [
+            {"id": "CAND-1", "title": "Path traversal in a", "cwe": "CWE-22", "file": "a1.py",
+             "vvs_validation": {"calculated_confidence": 0.61}},
+            {"id": "CAND-2", "title": "Hardcoded API key in b", "cwe": "CWE-798", "file": "b1.py",
+             "vvs_validation": {"calculated_confidence": 0.62}},
+            {"id": "CAND-3", "title": "Path traversal in c", "cwe": "CWE-22", "file": "a2.py",
+             "vvs_validation": {"calculated_confidence": 0.70}},
+            {"id": "CAND-4", "title": "Hardcoded API key in d", "cwe": "CWE-798", "file": "b2.py",
+             "vvs_validation": {"calculated_confidence": 0.80}},
+        ]
+        chains = build_exploit_chains(findings)
+        self.assertEqual(len(chains), 2)
+        self.assertNotEqual(chains[0]["title"], chains[1]["title"])
+        self.assertIn("a1.py", chains[0]["title"])
+        self.assertIn("b1.py", chains[0]["title"])
+
+        runner = VulnerabilityHarnessRunner("vh-ch", "owner/repo", provider="github")
+        runner.confirmed = chains
+        created = []
+        with patch("studio.harness.engine.setting_str", return_value="ghp-tok"), \
+             patch("studio.codex.github.github_list_issues", return_value=[]), \
+             patch("studio.codex.github.github_create_issue",
+                   side_effect=lambda title, **kw: created.append(title) or (True, "url")):
+            runner._create_github_issues()
+        self.assertEqual(len(created), 2)
+
+    def test_chain_confidence_is_min_of_links(self):
+        """Issue #264: kedjans konfidens ska vara lägsta länkens, inte 0.90."""
+        findings = [
+            {"id": "CAND-1", "title": "Path traversal", "cwe": "CWE-22", "file": "a.py",
+             "vvs_validation": {"calculated_confidence": 0.61}},
+            {"id": "CAND-2", "title": "Hardcoded API key", "cwe": "CWE-798", "file": "b.py",
+             "vvs_validation": {"calculated_confidence": 0.62}},
+        ]
+        chains = build_exploit_chains(findings)
+        self.assertEqual(len(chains), 1)
+        self.assertAlmostEqual(chains[0]["vvs_validation"]["calculated_confidence"], 0.61)
+
 
 class NeverSubmitTests(unittest.TestCase):
     def test_real_xss_mentioning_csp_is_kept(self):

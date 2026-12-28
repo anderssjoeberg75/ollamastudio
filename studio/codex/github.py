@@ -54,7 +54,7 @@ def code_repos_root(create=False):
     return path
 
 
-_GH_URL_RE = re.compile(r"^(?:https?://github\.com/|git@github\.com:)(.*)$")
+_GH_URL_RE = re.compile(r"^(?:https?://(?:www\.)?github\.com/|git@github\.com:)(.*)$", re.IGNORECASE)
 
 
 def _normalize_gh_slug(slug_or_url):
@@ -231,8 +231,12 @@ def github_fetch_repo(slug, branch=""):
     precis som git_push() gör vid pushen.
     """
     raw = (slug or "").strip().strip("/")
-    m = re.match(r"^(?:https?://[^/]+/|git@[^:]+:)?([^/]+/[^/]+?)(?:\.git)?/?$", raw)
-    slug = m.group(1) if m else raw
+    if "://" in raw or raw.startswith("git@"):
+        if not _GH_URL_RE.match(raw):
+            return False, "Ogiltig GitHub-URL (bara github.com stöds)", ""
+        slug = _normalize_gh_slug(raw)
+    else:
+        slug = raw[:-4] if raw.endswith(".git") else raw
     if not _SLUG_RE.match(slug):
         return False, "Ogiltigt repo-namn (väntar ägare/namn)", ""
     if not git_available():
@@ -466,10 +470,12 @@ def github_create_issue(title, description="", labels=None, project_slug=None):
         return False, str(e)
 
 
-def github_list_issues(project_slug=None, state="open", max_items=200):
+def github_list_issues(project_slug=None, state="open", max_items=200, raise_on_error=False):
     """Lista issues från GitHub för ett repo med stöd för paginering."""
     token = setting_str("github_token") or os.environ.get("GITHUB_TOKEN", "")
     if not token:
+        if raise_on_error:
+            raise RuntimeError("No GitHub token configured")
         return []
 
     slug = _normalize_gh_slug(project_slug)
@@ -478,12 +484,15 @@ def github_list_issues(project_slug=None, state="open", max_items=200):
         if owner and repo:
             slug = f"{owner}/{repo}"
     if not slug or "/" not in slug:
+        if raise_on_error:
+            raise RuntimeError("Invalid GitHub repository slug")
         return []
 
     owner, repo = slug.split("/", 1)
     all_issues = []
     page = 1
     per_page = min(100, max_items)
+    truncated = False
     while len(all_issues) < max_items:
         url = f"{GITHUB_API}/repos/{owner}/{repo}/issues?state={state}&per_page={per_page}&page={page}"
         req = urllib.request.Request(
@@ -515,10 +524,17 @@ def github_list_issues(project_slug=None, state="open", max_items=200):
                 })
             if len(data) < per_page:
                 break
+            if len(all_issues) >= max_items:
+                truncated = True
+                break
             page += 1
         except Exception:
+            if raise_on_error:
+                raise
             _log.debug("ignored exception", exc_info=True)
             break
+    if truncated and raise_on_error:
+        raise RuntimeError("GitHub issue listing truncated at %d items" % max_items)
     return all_issues[:max_items]
 
 

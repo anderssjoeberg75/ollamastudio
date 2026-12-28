@@ -29,12 +29,14 @@ _GIT_HARDEN = [
     "-c", "diff.ignoreSubmodules=all",
     "-c", "status.submoduleSummary=false",
     "-c", "submodule.recurse=false",
-    # Inget i repots konfiguration får starta program på värden (Issue #186).
+    # Inget i repots konfiguration får starta program på värden (Issue #186, #251).
     "-c", "commit.gpgSign=false",
     "-c", "tag.gpgSign=false",
     "-c", "credential.helper=",
     "-c", "core.sshCommand=ssh",
     "-c", "core.attributesFile=/dev/null",
+    "-c", "remote.origin.receivepack=git-receive-pack",
+    "-c", "remote.origin.uploadpack=git-upload-pack",
 ]
 
 # Drivrutiner som .gitattributes kan koppla till godtyckliga kommandon.
@@ -42,18 +44,25 @@ _DRIVER_KEYS_RE = r"^(filter|diff|merge)\..*\.(clean|smudge|process|textconv|com
 
 
 def _driver_overrides(root, env):
-    """`-c <nyckel>=` för varje filter-/diff-/merge-drivrutin som konfigurationen definierar
-    (även via include). Ett tomt värde stänger av drivrutinen. Att läsa konfigurationen
-    startar inga program, så det görs med vanlig git."""
-    try:
-        p = subprocess.run(["git"] + _GIT_HARDEN + ["config", "--includes", "--name-only",
-                                                    "--get-regexp", _DRIVER_KEYS_RE],
-                           cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=10, env=env)
-    except Exception:
-        return []
+    """`-c <nyckel>=` för varje filter-/diff-/merge-drivrutin som repots egen
+    konfiguration definierar (--local och ev. --worktree, inkl. include).
+    Användarens globala ~/.gitconfig (t.ex. git-lfs med required=true) lämnas
+    orörd (Issue #186, #229)."""
+    keys = set()
+    for scope in ("--local", "--worktree"):
+        try:
+            p = subprocess.run(
+                ["git"] + _GIT_HARDEN + ["config", scope, "--includes", "--name-only",
+                                         "--get-regexp", _DRIVER_KEYS_RE],
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=10, env=env,
+            )
+            if p.returncode == 0 and p.stdout:
+                keys.update(p.stdout.split())
+        except Exception:
+            pass
     out = []
-    for key in sorted(set((p.stdout or "").split())):
+    for key in sorted(keys):
         out += ["-c", key + "="]
     return out
 
@@ -76,7 +85,8 @@ def _git(args, timeout=30, extra_env=None, cwd=None):
     if extra_env:
         env.update(extra_env)
     try:
-        p = subprocess.run(["git"] + _GIT_HARDEN + _driver_overrides(root, env) + list(args), cwd=root,
+        push_harden = ["-c", "protocol.file.allow=never"] if (args and args[0] == "push") else []
+        p = subprocess.run(["git"] + _GIT_HARDEN + push_harden + _driver_overrides(root, env) + list(args), cwd=root,
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            timeout=timeout, env=env)
         return p.returncode, (p.stdout or "").rstrip("\r\n"), (p.stderr or "").strip()
@@ -270,14 +280,6 @@ def git_auth_env(token, provider="gitlab", scope=None):
     return env
 
 
-def _authed_push_url(owner, repo, token):
-    return "https://x-access-token:%s@github.com/%s/%s.git" % (token, owner, repo)
-
-
-def _authed_gitlab_push_url(host, slug, token, scheme="http"):
-    return "%s://oauth2:%s@%s/%s.git" % (scheme, token, host, slug)
-
-
 def git_push(branch=None):
     branch = (branch or git_current_branch() or "").strip()
     if not branch:
@@ -311,7 +313,8 @@ def git_push(branch=None):
         if token:
             extra_env = git_auth_env(token, provider, scope=f"{scheme}://{host}/")
 
-    rc, out, err = _git(["push", "-u", destination, "HEAD:refs/heads/" + branch],
+    rc, out, err = _git(["push", "--receive-pack=git-receive-pack", "-u", destination,
+                         "HEAD:refs/heads/" + branch],
                         timeout=120, extra_env=extra_env)
     # Maskera känd token och generiska embedded credentials i URL:er (user:pass@host)
     def _sanitize(text):

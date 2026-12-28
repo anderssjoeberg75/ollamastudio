@@ -11,6 +11,7 @@ import time
 import uuid
 
 from ..config import setting_bool, setting_str
+from .proc import run_killable
 from studio.logging_util import get_logger as _get_logger
 _log = _get_logger(__name__)
 
@@ -74,18 +75,56 @@ def _inside(path, root):
     return path == root or path.startswith(root + os.sep)
 
 
-def _remove_planted_git(git_dir, had_git):
-    """Ta bort en .git som containern skapade i en arbetsyta utan repo (Issue #186).
-    Returnerar True om något togs bort."""
+def _chmod_rmtree(path):
+    """Ta bort en katalog även om containern satt chmod 0500 på den (Issue #251)."""
+    if os.path.islink(path) or not os.path.isdir(path):
+        os.unlink(path)
+        return
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        for root, dirs, files in os.walk(path):
+            for name in dirs + files:
+                try:
+                    os.chmod(os.path.join(root, name), 0o700)
+                except OSError:
+                    pass
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+        shutil.rmtree(path)
+
+
+def _remove_planted_git(git_dir, had_git, allow_empty_mountpoint=False):
+    """Ta bort en .git som containern skapade i en arbetsyta utan repo (Issue #186, #251).
+
+    Döper först om katalogen (kräver bara skrivrätt i arbetsytan, inte i .git) så att
+    containern inte kan låsa kvar .git med chmod 0500. Returnerar True om något
+    planterat upptäcktes (även om slutlig städning av .git.blocked-* misslyckades)."""
     if had_git or not os.path.lexists(git_dir):
         return False
+    # En tom katalog skapad av Docker för readonly tmpfs-mountpoint tas bort tyst.
+    if allow_empty_mountpoint and os.path.isdir(git_dir) and not os.path.islink(git_dir):
+        try:
+            if not os.listdir(git_dir):
+                os.rmdir(git_dir)
+                return False
+        except OSError:
+            pass
+    blocked = git_dir + ".blocked-" + uuid.uuid4().hex
+    target = git_dir
     try:
-        if os.path.isdir(git_dir) and not os.path.islink(git_dir):
-            shutil.rmtree(git_dir)
-        else:
-            os.unlink(git_dir)
+        os.rename(git_dir, blocked)
+        target = blocked
     except OSError as e:
-        _log.warning("could not remove planted .git at %s: %s", git_dir, e)
+        _log.error("could not rename planted .git at %s: %s", git_dir, e)
+    try:
+        _chmod_rmtree(target)
+    except OSError as e:
+        _log.error("could not remove planted .git at %s: %s", target, e)
+    if os.path.lexists(git_dir):
+        _log.error("planted .git still exists at %s after removal attempt", git_dir)
     return True
 
 
@@ -123,9 +162,14 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
     # capabilities and run as the host user so the container cannot write
     # root-owned files or reach host git through .git (Issue #125). Network is
     # left on by default; see code_sandbox_isolate_network.
+    docker_bin = "docker"
+    if os.name == "nt":
+        found_docker = shutil.which("docker")
+        if found_docker and found_docker.lower().endswith((".cmd", ".bat")):
+            docker_bin = found_docker
     cname = "ostudio-" + uuid.uuid4().hex[:12]
     cmd = [
-        "docker", "run", "--rm", "-i",
+        docker_bin, "run", "--rm", "-i",
         "--name", cname,
         "--security-opt", "no-new-privileges",
         "--cap-drop", "ALL",
@@ -143,11 +187,13 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
         "-w", "/workspace",
     ]
     # .git skrivskyddat: kod i containern får inte plantera hooks/fsmonitor som
-    # host-gitkommandon sedan kör (Issue #125).
+    # host-gitkommandon sedan kör (Issue #125, #251).
     git_dir = os.path.join(abs_cwd, ".git")
     had_git = os.path.lexists(git_dir)
     if had_git:
         cmd += ["-v", f"{git_dir}:/workspace/.git:ro"]
+    else:
+        cmd += ["--mount", "type=tmpfs,destination=/workspace/.git,readonly"]
 
     # Skicka med ofarliga miljövariabler vid behov
     if env:
@@ -158,26 +204,30 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
     cmd.append(img)
     cmd.extend(toks)
 
-    try:
-        p = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            stdin=subprocess.DEVNULL
-        )
-    except subprocess.TimeoutExpired:
-        # Issue #56: Döda containern vid timeout
+    def _stop_container():
         try:
-            subprocess.run(["docker", "rm", "-f", cname], capture_output=True, timeout=15)
+            subprocess.run([docker_bin, "rm", "-f", cname], capture_output=True, timeout=15)
         except Exception:
             pass
-        _remove_planted_git(git_dir, had_git)
+
+    proc_cap = max(4096, int(output_cap) * 4)
+    try:
+        p = run_killable(cmd, timeout=timeout, text=True, output_cap=proc_cap)
+    except subprocess.TimeoutExpired:
+        # Issue #56: Döda containern vid timeout
+        _stop_container()
+        _remove_planted_git(git_dir, had_git, allow_empty_mountpoint=True)
         return False, f"Timeout efter {timeout}s – containern {cname} stoppad"
     except Exception as e:
-        _remove_planted_git(git_dir, had_git)
+        _stop_container()
+        _remove_planted_git(git_dir, had_git, allow_empty_mountpoint=True)
         return False, f"Kunde inte köra i sandlåda: {e}"
-    if _remove_planted_git(git_dir, had_git):
+
+    if getattr(p, "truncated", False):
+        _stop_container()
+
+    planted = _remove_planted_git(git_dir, had_git, allow_empty_mountpoint=True)
+    if planted or (not had_git and os.path.lexists(git_dir)):
         return False, ("[sandbox: %s] blockerat: kommandot skapade .git i arbetsytan – den har tagits bort "
                        "(host-git skulle annars köra dess filter)" % img)
 
@@ -187,4 +237,4 @@ def run_in_sandbox(toks, cwd, timeout=120, env=None, output_cap=20000, allowed_r
         out = out[:output_cap] + "\n… (avkortat)"
 
     header = f"[sandbox: {img}] exit {p.returncode}"
-    return (p.returncode == 0), header + ("\n" + out if out else "")
+    return (p.returncode == 0 and not getattr(p, "truncated", False)), header + ("\n" + out if out else "")

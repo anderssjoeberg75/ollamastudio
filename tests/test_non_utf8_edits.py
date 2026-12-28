@@ -127,9 +127,10 @@ class UndoGitGuardTests(unittest.TestCase):
             self.assertEqual(f.read(), "[core]\n")
 
     def test_delete_through_symlink_refused(self):
+        # Använder cfg/config (inte cfg/HEAD som blockeras av bare-repo-spärren i #260).
         os.makedirs(os.path.join(self.root, "cfg"))
-        workspace.ws_write_file("cfg/HEAD", "new file\n")
+        workspace.ws_write_file("cfg/config", "new file\n")
         self._swap_to_git_symlink()
-        ok, _ = workspace.undo_file("cfg/HEAD")
+        ok, _ = workspace.undo_file("cfg/config")
         self.assertFalse(ok)
-        self.assertTrue(os.path.isfile(os.path.join(self.root, ".git", "HEAD")))
+        self.assertTrue(os.path.isfile(os.path.join(self.root, ".git", "config")))

@@ -218,8 +218,8 @@ def gitlab_create_mr(title, body, target_branch=None, source_branch=None):
         return False, "Ingen GitLab-token angiven (⚙ Inställningar)"
 
     info = git_remote_info()
-    if not info or not info.get("slug"):
-        return False, "Hittar inte GitLab-repo (origin måste peka på ett git-repo)"
+    if not info or info.get("provider") != "gitlab" or not info.get("slug"):
+        return False, "Hittar inte GitLab-repo (origin måste peka på konfigurerat GitLab-repo)"
 
     slug = info["slug"]
     encoded_project = urllib.parse.quote(slug, safe="")
@@ -436,10 +436,12 @@ def extract_findings_from_text(text):
     return findings
 
 
-def gitlab_list_issues(project_slug=None, state="opened", max_items=200):
+def gitlab_list_issues(project_slug=None, state="opened", max_items=200, raise_on_error=False):
     """Lista issues från GitLab för ett projekt med fullt stöd för paginering."""
     token = (setting_str("gitlab_token") or os.environ.get("GITLAB_TOKEN") or "").strip()
     if not token:
+        if raise_on_error:
+            raise RuntimeError("No GitLab token configured")
         return []
     if (project_slug or "").strip():
         slug = _normalize_gl_slug(project_slug)     # tom = ogiltig/främmande värd → inget anrop
@@ -447,11 +449,14 @@ def gitlab_list_issues(project_slug=None, state="opened", max_items=200):
         info = git_remote_info()
         slug = info.get("slug") if info else ""
     if not slug:
+        if raise_on_error:
+            raise RuntimeError("Invalid GitLab project slug")
         return []
     encoded_project = urllib.parse.quote(slug, safe="")
     api = gitlab_api_url()
     all_issues = []
     page = 1
+    truncated = False
     while len(all_issues) < max_items:
         per_page = min(100, max_items - len(all_issues))
         url = f"{api}/projects/{encoded_project}/issues?state={state}&per_page={per_page}&page={page}"
@@ -470,13 +475,20 @@ def gitlab_list_issues(project_slug=None, state="opened", max_items=200):
                     break
                 all_issues.extend(data)
                 next_page = resp.headers.get("X-Next-Page")
-                if not next_page:
+                if not next_page or not str(next_page).isdigit():
+                    break
+                if len(all_issues) >= max_items:
+                    truncated = True
                     break
                 page = int(next_page)
         except Exception:
+            if raise_on_error:
+                raise
             _log.debug("ignored exception", exc_info=True)
             break
-    return all_issues
+    if truncated and raise_on_error:
+        raise RuntimeError("GitLab issue listing truncated at %d items" % max_items)
+    return all_issues[:max_items]
 
 
 def gitlab_comment_issue(issue_iid, note, project_slug=None):

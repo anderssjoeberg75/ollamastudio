@@ -86,6 +86,13 @@ class ChatRoutes(BaseHandler):
                     self._emit_content(chunk)
         except (BrokenPipeError, ConnectionResetError):
             return
+        except Exception as e:
+            _log.warning("upstream search-chat step 1 stream failed", exc_info=True)
+            try:
+                self._emit({"error": "Uppströmsfel: %s" % e})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         finally:
             try:
                 up1.close()
@@ -157,6 +164,13 @@ class ChatRoutes(BaseHandler):
                 if c:
                     self._emit_content(c)
         except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as e:
+            _log.warning("upstream search-chat step 2 stream failed", exc_info=True)
+            try:
+                self._emit({"error": "Uppströmsfel: %s" % e})
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
         finally:
             try:

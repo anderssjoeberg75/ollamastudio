@@ -40,7 +40,42 @@ class ScheduleAnchorTests(unittest.TestCase):
                 patch.object(scheduler, "run_headless_audit", return_value=(True, "ok", 0, 0)), \
                 patch.object(scheduler.time, "time", return_value=1000.0):
             scheduler._execute_job("j")
-        self.assertEqual(update.call_args.kwargs["next_run"], 130600.0)
+        # Issue #241: claimen skriver next_run=130600.0 en gång och slutstatusen skriver inte över den.
+        next_runs = [c.kwargs["next_run"] for c in update.call_args_list if "next_run" in c.kwargs]
+        self.assertEqual(next_runs, [130600.0])
+
+    def test_next_run_is_always_in_the_future_when_anchor_hour_differs(self):
+        """Issue #241 del 1: compute_next_run med ankare får aldrig returnera en tid <= base_ts."""
+        import datetime
+        # Ankare kl 03:00 dag 1, run_time="02:00", nu kl 02:30 dag 2 -> efter replace(02:00) hamnade cand i det förflutna!
+        anchor = datetime.datetime(2026, 11, 10, 3, 0).timestamp()
+        now = datetime.datetime(2026, 11, 11, 2, 30).timestamp()
+        nxt = scheduler.compute_next_run(24, "02:00", from_time=now, anchor=anchor)
+        self.assertGreater(nxt, now, "next_run hamnade i det förflutna!")
+
+    def test_schedule_edit_during_run_is_kept(self):
+        """Issue #241 del 2: om användaren ändrar schemat under körning får den nya next_run inte skrivas över."""
+        import tempfile
+        from studio import config
+        with tempfile.TemporaryDirectory() as tmp:
+            old_db = config.DB_PATH
+            config.DB_PATH = os.path.join(tmp, "sched.db")
+            try:
+                job = scheduler.schedule_save({"project": "o/r", "provider": "github",
+                                               "interval_hours": 24, "run_time": "02:00"})
+                edited_next = [None]
+                def audit_with_user_edit(**kw):
+                    saved = scheduler.schedule_save({"id": job["id"], "project": "o/r",
+                                                     "interval_hours": 168, "run_time": "22:00"})
+                    edited_next[0] = saved["next_run"]
+                    return True, "ok", 0, 0
+                with patch.object(scheduler, "run_headless_audit", side_effect=audit_with_user_edit):
+                    scheduler._execute_job(job["id"])
+                after = scheduler.schedule_get(job["id"])
+                self.assertEqual(after["next_run"], edited_next[0],
+                                 "Användarens ändrade next_run skrevs över av det avslutade jobbet!")
+            finally:
+                config.DB_PATH = old_db
 
 
 @unittest.skipUnless(hasattr(time, "tzset"), "tzset saknas")

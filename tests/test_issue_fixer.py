@@ -335,6 +335,29 @@ class IssueFixerRunTests(_DbTestCase):
         self._run()
         self.assertNotIn("fix-test0001", fixer._active_fix_tasks)
 
+    def test_latin1_file_is_not_corrupted_with_replacement_char(self):
+        """Issue #272: Latin-1-filer får aldrig skrivas om med U+FFFD eller tappa CRLF."""
+        raw = b"# -*- coding: latin-1 -*-\r\n# F\xf6rfattare: J\xf6rgen\r\ndef add(a, b):\r\n    return a - b\r\n"
+        with open(self.target, "wb") as fh:
+            fh.write(raw)
+        runner = self._run()
+        with open(self.target, "rb") as fh:
+            after = fh.read()
+        self.assertNotIn(b"\xef\xbf\xbd", after)
+        self.assertEqual(after, raw)
+        status = fixer.get_issue_fix_status("fix-test0001")
+        self.assertIn("UTF-8", status["log"])
+
+    def test_crlf_utf8_file_preserves_crlf_after_patch(self):
+        """Issue #272: en helt CRLF-kodad UTF-8-fil ska behålla CRLF efter patch."""
+        raw = b"def add(a, b):\r\n    return a - b\r\n"
+        with open(self.target, "wb") as fh:
+            fh.write(raw)
+        self._run()
+        with open(self.target, "rb") as fh:
+            after = fh.read()
+        self.assertEqual(after, self.PATCHED.replace("\n", "\r\n").encode("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

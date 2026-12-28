@@ -79,28 +79,29 @@ class TestAgentorIntegration(unittest.TestCase):
         self.assertIn("Docker daemon hittades inte", msg)
 
     @patch("studio.codex.sandbox.docker_available", return_value=True)
-    @patch("subprocess.run")
+    @patch("studio.codex.sandbox.run_killable")
     def test_run_in_sandbox_calls_docker(self, mock_subp, mock_docker):
         mock_proc = MagicMock()
         mock_proc.returncode = 0
         mock_proc.stdout = "All tests passed!"
         mock_proc.stderr = ""
+        mock_proc.truncated = False
         mock_subp.return_value = mock_proc
 
         ok, msg = run_in_sandbox(["pytest"], cwd=".", timeout=60)
         self.assertTrue(ok)
         self.assertIn("All tests passed!", msg)
         self.assertIn("[sandbox: python:3.12-slim]", msg)
-        
-        # Verifiera att subprocess.run kallades med docker och DEVNULL
+
+        # Verifiera att run_killable kallades med docker och begränsad output_cap (Issue #222)
         cmd_args = mock_subp.call_args[0][0]
         self.assertEqual(cmd_args[0], "docker")
         self.assertIn("-w", cmd_args)
         self.assertIn("/workspace", cmd_args)
-        self.assertEqual(mock_subp.call_args[1].get("stdin"), unittest.mock.ANY)
+        self.assertGreater(mock_subp.call_args[1].get("output_cap", 0), 0)
 
     @patch("studio.codex.sandbox.docker_available", return_value=True)
-    @patch("subprocess.run")
+    @patch("studio.codex.sandbox.run_killable")
     def test_sandbox_refuses_to_mount_cwd_outside_allowed_root(self, mock_subp, mock_docker):
         """Issue #119: cwd från anroparen får inte montera en godtycklig värdkatalog."""
         with tempfile.TemporaryDirectory() as allowed, tempfile.TemporaryDirectory() as outside:
@@ -110,11 +111,12 @@ class TestAgentorIntegration(unittest.TestCase):
         mock_subp.assert_not_called()
 
     @patch("studio.codex.sandbox.docker_available", return_value=True)
-    @patch("subprocess.run")
+    @patch("studio.codex.sandbox.run_killable")
     def test_sandbox_accepts_cwd_inside_allowed_root(self, mock_subp, mock_docker):
         proc = MagicMock()
         proc.returncode = 0
         proc.stdout, proc.stderr = "ok", ""
+        proc.truncated = False
         mock_subp.return_value = proc
         with tempfile.TemporaryDirectory() as allowed:
             ok, msg = run_in_sandbox(["ls"], cwd=allowed, allowed_root=allowed)
@@ -122,12 +124,13 @@ class TestAgentorIntegration(unittest.TestCase):
         self.assertIn("ok", msg)
 
     @patch("studio.codex.sandbox.docker_available", return_value=True)
-    @patch("subprocess.run")
+    @patch("studio.codex.sandbox.run_killable")
     def test_sandbox_command_tokens_are_not_docker_flags(self, mock_subp, mock_docker):
         """Issue #118: tokens hamnar efter image och tolkas som containerkommandon."""
         proc = MagicMock()
         proc.returncode = 0
         proc.stdout, proc.stderr = "", ""
+        proc.truncated = False
         mock_subp.return_value = proc
         with tempfile.TemporaryDirectory() as allowed:
             run_in_sandbox(["--privileged", "ls"], cwd=allowed, allowed_root=allowed)

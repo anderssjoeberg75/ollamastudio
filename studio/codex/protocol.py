@@ -67,7 +67,11 @@ def agent_system_prompt(mode=None, task=None, lang="en"):
     mode = mode if mode in CODE_MODES else code_mode()
     # Projektöversikten läggs FÖRST: vet agenten vad det är för projekt slipper den
     # bränna steg på att lista mappar, och svaren blir konkreta från början.
-    brief = project_brief()
+    try:
+        brief = project_brief()
+    except Exception:
+        _log.warning("project_brief failed", exc_info=True)
+        brief = ""
     return (
         (brief + "\n\n" if brief else "") +
         "You are Codex, an autonomous coding and security agent working in the workspace repository. "
@@ -188,6 +192,14 @@ def _coerce_scalar(tok):
             return tok
 
 
+# Skrivande verktyg får aldrig räddas heuristiskt med regex – trasig JSON skulle
+# skriva avhugget/oescapat innehåll rakt till disk (Issue #255).
+_NO_HEURISTIC = {
+    "write_file", "write_to_file", "edit_file", "edit_file_batch",
+    "replace_file_content", "replace_file",
+}
+
+
 def recover_garbled_tool_args(name, snippet):
     """Försök rädda argument om modellen skrev trasig JSON eller hybrid-format."""
     if not snippet:
@@ -196,10 +208,14 @@ def recover_garbled_tool_args(name, snippet):
     trimmed = snippet.strip()
     if trimmed.startswith("{") and not trimmed.endswith("}"):
         try:
-            return json.loads(trimmed + "}")
+            obj = json.loads(trimmed + "}")
+            if isinstance(obj, dict):
+                return obj
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             pass
+    if name in _NO_HEURISTIC:
+        return None
     # 2. Heuristisk extraktion av nyckel-värde: citerade strängar ELLER ociterade
     #    tal/booleans (annars tappades t.ex. {"start": 1} i det här fallback-läget).
     args = {}
@@ -258,7 +274,8 @@ def parse_tool_call(text):
         if name in ("git_status", "tree"):      # verktyg utan argument
             return {"name": name, "args": {}}
         # Försök rädda ofullständig JSON / avklippt klammer
-        rec_args = recover_garbled_tool_args(name, text[k:k + 400])
+        rec_snippet = text[k:] if name in _NO_HEURISTIC else text[k:k + 400]
+        rec_args = recover_garbled_tool_args(name, rec_snippet)
         if rec_args:
             return {"name": name, "args": rec_args}
     # Bare JSON is a tool call only when it is the complete response.

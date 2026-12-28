@@ -50,3 +50,17 @@ class CRLFEditTests(unittest.TestCase):
         self.assertTrue(workspace.undo_file("file.txt")[0])
         with open(self.path, "rb") as f:
             self.assertEqual(f.read(), self.original)
+
+    def test_mixed_line_endings_preserved_in_compute_edit_and_batch(self):
+        """Issue #273: en enstaka CRLF-rad får inte konvertera resten av filen till CRLF."""
+        mixed = "line1\nline2\nWIN = 'x'\r\nline4\nline5\n"
+        expected = "line1\nline2\nWIN = 'x'\r\nline4\nLINE5\n"
+        self.assertEqual(workspace.compute_edit(mixed, "line5", "LINE5", "m.py"), expected)
+        got_batch, count = workspace.compute_batch(mixed, [{"old_text": "line5", "new_text": "LINE5"}])
+        self.assertEqual(count, 1)
+        self.assertEqual(got_batch, expected)
+        # Redigering som träffar CRLF-raden ska bevara dess CRLF utan att röra övriga LF-rader
+        expected_win = "line1\nline2\nWIN = 'y'\r\nline4\nline5\n"
+        self.assertEqual(workspace.compute_edit(mixed, "WIN = 'x'\nline4", "WIN = 'y'\nline4", "m.py"), expected_win)
+        got_batch2, _ = workspace.compute_batch(mixed, [{"old_text": "WIN = 'x'\nline4", "new_text": "WIN = 'y'\nline4"}])
+        self.assertEqual(got_batch2, expected_win)

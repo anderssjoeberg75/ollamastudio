@@ -60,7 +60,7 @@ from studio.codex.protocol import *                                    # noqa: F
 from studio.codex.protocol import _json_object_at, _denied, _tools_help  # noqa: F401,E402
 from studio.codex.commands import *                                    # noqa: F401,F403,E402
 from studio.codex.gitops import *                                      # noqa: F401,F403,E402
-from studio.codex.gitops import _git, _authed_push_url                 # noqa: F401,E402
+from studio.codex.gitops import _git                                # noqa: F401,E402
 from studio.codex.github import *                                      # noqa: F401,F403,E402
 from studio.codex.github import _rmtree_force, _repos_cache            # noqa: F401,E402
 from studio.codex.gitlab import *                                      # noqa: F401,F403,E402

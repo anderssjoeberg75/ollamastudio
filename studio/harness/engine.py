@@ -434,14 +434,35 @@ def _hunter_lenses(attack_class, profile):
     return lenses
 
 
+def _safe_line(v):
+    """Konvertera LLM-radnummer säkert till 0..10_000_000 utan OverflowError (Issue #224)."""
+    import math
+    try:
+        f = float(v)
+        if not math.isfinite(f):
+            return 0
+        n = int(f)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if 0 < n < 10_000_000 else 0
+
+
+def _conf_pct(cand):
+    """Konfidens i procent (0.0–100.0) även om LLM gav en sträng eller saknat fält (Issue #224)."""
+    import math
+    raw = (cand.get("vvs_validation") or {}).get("calculated_confidence", 0.0)
+    try:
+        v = float(raw)
+        return v * 100.0 if math.isfinite(v) else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _same_finding(a, b):
     """Två agenters fynd i samma fil beskriver samma sak om CWE och rad stämmer, eller titeln är nästan lika."""
     import difflib
     cwe = lambda x: "".join(re.findall(r"\d+", str(x.get("cwe") or "")))[:6]
-    try:
-        near = abs(int(a.get("line") or 0) - int(b.get("line") or 0)) <= 5
-    except (TypeError, ValueError):
-        near = False
+    near = abs(_safe_line(a.get("line")) - _safe_line(b.get("line"))) <= 5
     if cwe(a) and cwe(a) == cwe(b) and near:
         return True
     ta = re.sub(r"\W+", " ", str(a.get("title") or "").lower()).strip()
@@ -461,12 +482,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=False, email_to="",
                  apply_all_skills=None, provider="github",
-                 min_confidence=0.60, strict_gate=False, llm_timeout=180):
+                 min_confidence=0.60, strict_gate=False, llm_timeout=180, branch=""):
         super().__init__(daemon=True)
         provider = (provider or "github").strip().lower()
         if provider not in HARNESS_PROVIDERS:
             raise ValueError("Unknown repository provider: %s" % provider)
         self.provider = provider
+        self.branch = (branch or "").strip()
         self._lock = threading.Lock()          # parallella agenter delar räknare och skill-statistik
         self.run_id = run_id
         self.project = project
@@ -475,15 +497,19 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.create_issues = create_issues
         self.send_email = send_email
         self.email_to = email_to
+        import math
         try:
             mc = float(min_confidence)
         except (TypeError, ValueError):
             mc = 0.60
+        if not math.isfinite(mc):
+            mc = 0.60
         self.min_confidence = max(0.10, min(0.99, mc / 100.0 if mc > 1.0 else mc))
         self.strict_gate = bool(strict_gate)
         try:
-            self.llm_timeout = max(30, min(600, int(llm_timeout)))
-        except (TypeError, ValueError):
+            lt = float(llm_timeout)
+            self.llm_timeout = max(30, min(600, int(lt))) if math.isfinite(lt) else 180
+        except (TypeError, ValueError, OverflowError):
             self.llm_timeout = 180
         self.log_lines = []
         self.status = "running"
@@ -1022,6 +1048,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 if not (isinstance(item, dict) and item.get("title") and item.get("problem")):
                     continue
                 item["file"] = u["path"]
+                item["line"] = _safe_line(item.get("line"))
                 item["unit_id"] = u["unit_id"]
                 item["found_by"] = [label]
                 if u.get("seed"):
@@ -1141,8 +1168,11 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 parsed = self._extract_json(resp)
                 verdict = str(parsed.get("verdict", "")).lower() if isinstance(parsed, dict) else ""
                 raw_conf = parsed.get("calculated_confidence", 0) if isinstance(parsed, dict) else 0
+                import math
                 try:
                     conf_score = float(raw_conf)
+                    if not math.isfinite(conf_score):
+                        conf_score = 0.0
                 except (ValueError, TypeError):
                     conf_score = 0.0
                 skeptic_reason = ""
@@ -1155,6 +1185,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
                     s_verdict = str(s_parsed.get("verdict", "")).lower() if isinstance(s_parsed, dict) else ""
                     try:
                         s_conf = float(s_parsed.get("calculated_confidence", 0)) if isinstance(s_parsed, dict) else 0.0
+                        if not math.isfinite(s_conf):
+                            s_conf = 0.0
                     except (ValueError, TypeError):
                         s_conf = 0.0
                     conf_score = min(conf_score, s_conf)
@@ -1164,7 +1196,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
                             (s_parsed or {}).get("reasoning", "no viable exploit") if isinstance(s_parsed, dict)
                             else "unparseable answer")[:300]
 
-                cand["vvs_validation"] = parsed if isinstance(parsed, dict) else {"verdict": "rejected", "reasoning": "Parse error in VVS"}
+                from ..codex.issue_text import normalize_severity
+                cand["severity"] = normalize_severity(cand.get("severity"), default="medium")
+                cand["vvs_validation"] = dict(parsed) if isinstance(parsed, dict) else {"verdict": "rejected", "reasoning": "Parse error in VVS"}
+                cand["vvs_validation"]["calculated_confidence"] = conf_score
                 if isinstance(parsed, dict) and parsed.get("poc"):
                     cand["poc"] = parsed.get("poc")
                 if isinstance(parsed, dict) and isinstance(parsed.get("framework_refs"), list) and parsed["framework_refs"]:
@@ -1215,6 +1250,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
                 if skeptic_reason and not cand.get("rejection_reason"):
                     cand["rejection_reason"] = skeptic_reason
+                cand["vvs_validation"]["calculated_confidence"] = conf_score
                 if verdict == "confirmed" and conf_score >= self.min_confidence:
                     confirmed.append(cand)
                     self._log(f"✅ VVS CONFIRMED ({conf_score*100:.0f}% conf, CVSS {cvss_info['score']}): {cand.get('title')} ({cand.get('file')})")
@@ -1318,23 +1354,26 @@ class VulnerabilityHarnessRunner(threading.Thread):
             lines.append("## Confirmed Vulnerabilities (Action Required)")
             if not self.confirmed:
                 lines.append("*No confirmed high-confidence vulnerabilities found.*")
+            from ..codex.issue_text import fence_for
             for c in self.confirmed:
-                conf = c.get("vvs_validation", {}).get("calculated_confidence", 0.9)
-                poc = c.get("poc") or c.get("vvs_validation", {}).get("poc", "N/A")
+                conf_pct = _conf_pct(c)
+                poc = c.get("poc") or (c.get("vvs_validation") or {}).get("poc", "N/A")
+                fence = fence_for(poc)
                 s2s = c.get("source_to_sink", "N/A")
-                cvss_data = c.get("cvss", {})
+                cvss_data = c.get("cvss") or {}
                 cvss_str = f"{cvss_data.get('score', 7.5)} ({cvss_data.get('vector', 'N/A')})"
+                sev_up = str(c.get("severity") or "high").upper()
                 lines.extend([
-                    f"### {c.get('title')} [{c.get('severity', 'high').upper()}]",
+                    f"### {c.get('title')} [{sev_up}]",
                     f"- **Location**: `{c.get('file')}:{c.get('line', 1)}` ({c.get('cwe', 'CWE')})",
                     f"- **CVSS v3.1 Score**: `{cvss_str}`",
-                    f"- **Confidence Score (AWS Formula)**: `{conf*100:.0f}%`",
+                    f"- **Confidence Score (AWS Formula)**: `{conf_pct:.0f}%`",
                     f"- **Taint Flow (Source -> Sink)**: `{s2s}`",
                     f"- **Framework Controls**: {', '.join(map(str, c.get('framework_refs') or [])) or 'N/A'}",
                     f"- **Security Skills**: {', '.join(c.get('skills_applied') or []) or 'N/A'}",
                     f"- **Problem**: {c.get('problem')}",
                     f"- **Attack Vector**: {c.get('attack_vector')}",
-                    f"- **Verified Proof-of-Concept (PoC)**:\n```bash\n{poc}\n```",
+                    f"- **Verified Proof-of-Concept (PoC)**:\n{fence}bash\n{poc}\n{fence}",
                     f"- **Remediation**: {c.get('fix')}\n"
                 ])
             with open(report_path, "w", encoding="utf-8") as fh:
@@ -1383,11 +1422,12 @@ class VulnerabilityHarnessRunner(threading.Thread):
             body_lines.append("No confirmed vulnerabilities found. All security boundaries intact.")
         else:
             for idx, c in enumerate(self.confirmed, 1):
-                cvss_data = c.get("cvss", {})
+                cvss_data = c.get("cvss") or {}
                 cvss_score = cvss_data.get("score", "N/A")
                 cvss_vec = cvss_data.get("vector", "N/A")
+                sev_up = str(c.get("severity") or "high").upper()
                 body_lines.extend([
-                    f"{idx}. {c.get('title')} [{c.get('severity', 'high').upper()}]",
+                    f"{idx}. {c.get('title')} [{sev_up}]",
                     f"   Location: {c.get('file')}:{c.get('line', 1)} ({c.get('cwe', 'CWE')})",
                     f"   CVSS v3.1: {cvss_score} ({cvss_vec})",
                     f"   Problem: {c.get('problem')}",
@@ -1538,10 +1578,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
         """Klona/uppdatera det valda repot från rätt leverantör. Returnerar (ok, meddelande, sökväg)."""
         if self.provider == "gitlab":
             from ..codex.gitlab import gitlab_fetch_repo
-            ok, msg, path = gitlab_fetch_repo(self.project)
+            ok, msg, path = gitlab_fetch_repo(self.project, self.branch) if self.branch else gitlab_fetch_repo(self.project)
         else:
             from ..codex.github import github_fetch_repo
-            ok, msg, path = github_fetch_repo(self.project)
+            ok, msg, path = github_fetch_repo(self.project, self.branch) if self.branch else github_fetch_repo(self.project)
         if not ok and re.search(r"not found|403|401|authenticat|permission|could not read", msg or "", re.I):
             msg = (msg or "") + (" – om repot är privat: kontrollera att den sparade %s-tokenen har "
                                  "åtkomst till det (GitHub: scope 'repo' eller fine-grained med "
@@ -1549,66 +1589,91 @@ class VulnerabilityHarnessRunner(threading.Thread):
         return ok, msg, path
 
     def _create_github_issues(self):
+        import hashlib
+        from ..codex.issue_text import fence_for, normalize_severity, safe_issue_markdown
+
         if self.provider == "gitlab":
             if not setting_str("gitlab_token"):
                 self._log("No GitLab token configured, skipping automatic issue creation.")
                 return
-            from ..codex.gitlab import gitlab_create_issue as github_create_issue
-            from ..codex.gitlab import gitlab_list_issues
-
-            def github_list_issues(project_slug=None, state="open"):
-                return gitlab_list_issues(project_slug=project_slug, state="opened")
+            from ..codex.gitlab import gitlab_create_issue as issue_creator
+            from ..codex.gitlab import gitlab_list_issues as issue_lister
         else:
             if not setting_str("github_token"):
                 self._log("No GitHub token configured, skipping automatic issue creation.")
                 return
-            from ..codex.github import github_create_issue, github_list_issues
-        # Dubblettkontroll mot öppna issues och inom körningen (Issue #130).
+            from ..codex.github import github_create_issue as issue_creator
+            from ..codex.github import github_list_issues as issue_lister
+
+        # Dubblettkontroll mot ALLA (inkl. stängda) issues och fail-closed vid listfel (Issue #130, #234).
         try:
-            seen = {str(i.get("title") or "").strip().lower()
-                    for i in (github_list_issues(project_slug=self.project, state="open") or [])}
+            existing = issue_lister(project_slug=self.project, state="all", max_items=1000, raise_on_error=True) or []
         except Exception as e:
             self._log(f"Could not list existing issues, skipping issue creation: {e}")
             return
-        for c in self.confirmed:
-            title = c.get("title", "[SEC] Vulnerability")
-            key = str(title).strip().lower()
-            if key in seen:
-                self._log(f"Skipping duplicate issue: {title}")
+
+        seen_titles = set()
+        seen_fps = set()
+        for item in existing:
+            if not isinstance(item, dict):
                 continue
-            seen.add(key)
-            conf = c.get("vvs_validation", {}).get("calculated_confidence", 0.9)
-            poc = c.get("poc") or c.get("vvs_validation", {}).get("poc", "N/A")
-            s2s = c.get("source_to_sink", "N/A")
-            cvss_data = c.get("cvss", {})
-            desc = (
-                f"### Cloudflare Vulnerability Harness Finding\n\n"
-                f"- **Severity**: {c.get('severity', 'high').upper()} (CVSS v3.1: `{cvss_data.get('score', 'N/A')}`)\n"
-                f"- **CVSS Vector**: `{cvss_data.get('vector', 'N/A')}`\n"
-                f"- **Location**: `{c.get('file')}` (Line: {c.get('line', 1)})\n"
-                f"- **Classification**: {c.get('cwe', 'Security')}\n"
-                f"- **Calculated Confidence (AWS Steering Formula)**: `{conf*100:.0f}%`\n"
-                f"- **Taint Flow (Source to Sink)**: `{s2s}`\n"
-                f"- **Framework Controls**: {', '.join(map(str, c.get('framework_refs') or [])) or 'N/A'}\n"
-                f"- **Security Skills**: {', '.join(c.get('skills_applied') or []) or 'N/A'}\n\n"
-                f"### Problem & Risk\n{c.get('problem')}\n\n"
-                f"### Attack Vector & Evidence\n{c.get('attack_vector')}\n\n"
-                f"### Verified Proof-of-Concept (PoC)\n```bash\n{poc}\n```\n\n"
-                f"### Remediation Plan\n{c.get('fix')}\n\n"
-                f"---\n*Generated by Ollama Studio Vulnerability Harness (Run ID: {self.run_id})*"
-            )
-            labels = ["security", "vulnerability-harness", c.get("severity", "high")]
-            ok, msg = github_create_issue(title, description=desc, labels=labels, project_slug=self.project)
-            if ok:
-                self._log(f"Created GitHub Issue: {title}")
-            else:
-                self._log(f"Failed to create GitHub Issue: {msg}")
+            t = str(item.get("title") or "").strip().lower()
+            if t:
+                seen_titles.add(t)
+            body_text = str(item.get("description") or item.get("body") or "")
+            for m in re.findall(r"<!--\s*harness-fp:([0-9a-f]{16})\s*-->", body_text):
+                seen_fps.add(m)
+
+        for c in self.confirmed:
+            try:
+                title = str(c.get("title") or "[SEC] Vulnerability")
+                key = title.strip().lower()
+                norm_title = re.sub(r"\W+", " ", key).strip()
+                fp_raw = f"{c.get('file') or ''}|{c.get('cwe') or ''}|{norm_title}"
+                fp = hashlib.sha256(fp_raw.encode("utf-8", errors="replace")).hexdigest()[:16]
+                if fp in seen_fps or key in seen_titles:
+                    self._log(f"Skipping duplicate issue: {title}")
+                    continue
+                seen_titles.add(key)
+                seen_fps.add(fp)
+
+                conf_pct = _conf_pct(c)
+                poc = str(c.get("poc") or (c.get("vvs_validation") or {}).get("poc") or "N/A")
+                fence = fence_for(poc)
+                s2s = c.get("source_to_sink", "N/A")
+                cvss_data = c.get("cvss") or {}
+                sev = normalize_severity(c.get("severity"), default="high")
+                raw_desc = (
+                    f"### Cloudflare Vulnerability Harness Finding\n\n"
+                    f"- **Severity**: {sev.upper()} (CVSS v3.1: `{cvss_data.get('score', 'N/A')}`)\n"
+                    f"- **CVSS Vector**: `{cvss_data.get('vector', 'N/A')}`\n"
+                    f"- **Location**: `{c.get('file')}` (Line: {c.get('line', 1)})\n"
+                    f"- **Classification**: {c.get('cwe', 'Security')}\n"
+                    f"- **Calculated Confidence (AWS Steering Formula)**: `{conf_pct:.0f}%`\n"
+                    f"- **Taint Flow (Source to Sink)**: `{s2s}`\n"
+                    f"- **Framework Controls**: {', '.join(map(str, c.get('framework_refs') or [])) or 'N/A'}\n"
+                    f"- **Security Skills**: {', '.join(c.get('skills_applied') or []) or 'N/A'}\n\n"
+                    f"### Problem & Risk\n{c.get('problem')}\n\n"
+                    f"### Attack Vector & Evidence\n{c.get('attack_vector')}\n\n"
+                    f"### Verified Proof-of-Concept (PoC)\n{fence}bash\n{poc}\n{fence}\n\n"
+                    f"### Remediation Plan\n{c.get('fix')}\n\n"
+                    f"---\n*Generated by Ollama Studio Vulnerability Harness (Run ID: {self.run_id})*"
+                )
+                desc = safe_issue_markdown(raw_desc, cap=59900) + f"\n<!-- harness-fp:{fp} -->"
+                labels = ["security", "vulnerability-harness", sev]
+                ok, msg = issue_creator(title, description=desc, labels=labels, project_slug=self.project)
+                if ok:
+                    self._log(f"Created GitHub Issue: {title}")
+                else:
+                    self._log(f"Failed to create GitHub Issue: {msg}")
+            except Exception as e:
+                self._log(f"Failed to create issue for finding {c.get('title') if isinstance(c, dict) else c}: {e}")
 
 
 def start_vulnerability_harness(project, profile="standard", target_dir=None, create_issues=False,
                                 use_skills=True, extra_skills=None, send_email=False, email_to="",
                                 provider="github", return_runner=False,
-                                min_confidence=0.60, strict_gate=False, llm_timeout=180):
+                                min_confidence=0.60, strict_gate=False, llm_timeout=180, branch=""):
     init_harness_db()
     run_id = "vh-" + uuid.uuid4().hex[:8]
     from .skills import load_catalog
@@ -1634,7 +1699,8 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
         provider=provider,
         min_confidence=min_confidence,
         strict_gate=strict_gate,
-        llm_timeout=llm_timeout
+        llm_timeout=llm_timeout,
+        branch=branch,
     )
     with _runner_lock:
         _active_runners[run_id] = runner

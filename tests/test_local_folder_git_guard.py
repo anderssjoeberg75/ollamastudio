@@ -79,6 +79,46 @@ let localDir = mkDir(TREE);
         self.assertFalse(r["blocked"])
         self.assertEqual(r["tree"]["src"]["a.py"], "pwned")
 
+    def test_nested_bare_repo_files_blocked(self):
+        """Issue #260: HEAD på valfritt djup samt config/refs intill HEAD ska blockeras."""
+        self.assertTrue(self.run_js({}, "sub/HEAD")["blocked"])
+        self.assertTrue(self.run_js({".git": {}}, "a/b/HEAD")["blocked"])
+        self.assertTrue(self.run_js({"sub": {"HEAD": "ref: refs/heads/main\n"}}, "sub/config")["blocked"])
+        self.assertTrue(self.run_js({"sub": {"HEAD": "ref: refs/heads/main\n"}}, "sub/objects/x")["blocked"])
+        self.assertFalse(self.run_js({}, "src/config/app.py")["blocked"])
+        self.assertFalse(self.run_js({}, "app/config")["blocked"])
+
+
+class ServerNestedBareRepoGuardTests(unittest.TestCase):
+    """Issue #260 på servern: ws_write_file får inte tillåta kapslat bart git-repo."""
+
+    def test_server_blocks_nested_head_and_sibling_bare_repo_files(self):
+        import tempfile
+        from unittest.mock import patch
+        from studio.codex import workspace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = os.path.realpath(tmp)
+            os.makedirs(os.path.join(root, ".git"), exist_ok=True)
+            os.makedirs(os.path.join(root, "sub"), exist_ok=True)
+            with patch.object(workspace, "code_workspace_root", return_value=root):
+                with self.assertRaises(ValueError):
+                    workspace.ws_write_file("sub/HEAD", "ref: refs/heads/main\n")
+                with self.assertRaises(ValueError):
+                    workspace.ws_write_file("a/b/HEAD", "ref: refs/heads/main\n")
+                # Skapa HEAD på disk och verifiera att sub/config och sub/objects blockeras
+                with open(os.path.join(root, "sub", "HEAD"), "w", encoding="utf-8") as f:
+                    f.write("ref: refs/heads/main\n")
+                with self.assertRaises(ValueError):
+                    workspace.ws_write_file("sub/config", "[core]\n\tfsmonitor = evil\n")
+                with self.assertRaises(ValueError):
+                    workspace.ws_write_file("sub/objects/pack", "x")
+                # Normala filer i mapp utan HEAD får inte blockeras
+                r1 = workspace.ws_write_file("src/config/app.py", "x = 1\n")
+                self.assertEqual(r1["path"].replace("\\", "/"), "src/config/app.py")
+                r2 = workspace.ws_write_file("app/config", "k=v\n")
+                self.assertEqual(r2["path"].replace("\\", "/"), "app/config")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,7 +13,7 @@ from studio.codex.gitlab import (
     gitlab_list_repos, gitlab_fetch_repo, gitlab_create_mr
 )
 from studio.codex.gitops import (
-    git_remote_info, git_status_info, _authed_gitlab_push_url
+    git_remote_info, git_status_info
 )
 
 
@@ -68,10 +68,6 @@ class TestGitLabIntegration(unittest.TestCase):
         # Ogiltig
         s, h, sl, c = parse_gitlab_target("")
         self.assertIsNone(sl)
-
-    def test_authed_gitlab_push_url(self):
-        url = _authed_gitlab_push_url("gitlab.andrix.se", "user/repo", "secret", "http")
-        self.assertEqual(url, "http://oauth2:secret@gitlab.andrix.se/user/repo.git")
 
     def test_gitlab_list_repos_without_token(self):
         w.settings_set({"gitlab_token": None})
