@@ -340,6 +340,51 @@ def gitlab_create_issue(title, description="", labels=None, project_slug=None):
         return False, str(e)
 
 
+_TEMPLATE_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+.*|[-*_]{3,}|\*\*(?:title|titel)\s*:?\*\*.*|(?:title|titel)\s*:.*)$",
+    re.IGNORECASE,
+)
+_TEMPLATE_PREFIX_RE = re.compile(
+    r"^\s*(?:\*\*)?(?:description|beskrivning|location(?:\s*&\s*affected\s+code)?|"
+    r"plats(?:\s*&\s*berörd\s+kod)?|problem(?:\s*&\s*[^:\n]{1,40})?|"
+    r"step-by-step[^:\n]{0,40}|steg-för-steg[^:\n]{0,40}|"
+    r"acceptance\s+criteria[^:\n]{0,40}|acceptanskriterier[^:\n]{0,40}|"
+    r"verifiering|verification|åtgärd(?:splan)?|lösning|labels?)\s*:?(?:\*\*)?\s*",
+    re.IGNORECASE,
+)
+
+
+def default_labels_for_title(title, default_prio="P2"):
+    """Välj standardetiketter utifrån titelns prefix (Issue #331)."""
+    low = str(title or "").strip().lower()
+    suffix = f",{default_prio}" if default_prio else ""
+    if low.startswith("[sectest"):
+        return f"security,sectest{suffix}"
+    if low.startswith("[sec") or low.startswith("[sa"):
+        return f"security{suffix}"
+    if low.startswith("[ponytail") or re.search(
+        r"(\[ponytail|delete:|stdlib:|native:|reuse:|yagni:|shrink:|överarbet|förenkl|död kod|komplexitet|refactor)",
+        low,
+    ):
+        return f"refactor,ponytail{suffix}"
+    return f"security{suffix}"
+
+
+def meaningful_issue_body(description):
+    """Returnerar beskrivningstexten som återstår efter att tomma mallrubriker och
+    `**Title:**` / `**Description:**`-etiketter har rensats bort (Issue #331)."""
+    if not description:
+        return ""
+    kept = []
+    for raw_line in str(description).splitlines():
+        if _TEMPLATE_HEADING_RE.match(raw_line):
+            continue
+        cleaned = _TEMPLATE_PREFIX_RE.sub("", raw_line).strip()
+        if cleaned:
+            kept.append(cleaned)
+    return "\n".join(kept).strip()
+
+
 def extract_findings_from_text(text):
     """Extrahera strukturerade säkerhetsfynd ur modellens svarstext om inga TOOL create_issue anropades.
     Delar upp både markdown-rubriker (###) och numrerade listpunkter (1. **...**) i separata issues,
@@ -360,10 +405,11 @@ def extract_findings_from_text(text):
                     if isinstance(item, dict) and item.get("title"):
                         t = item["title"].strip()
                         d = (item.get("description") or "").strip()
-                        l = item.get("labels") or ("security,P2" if "[sec" in t.lower() else "refactor,ponytail,P2")
+                        if len(meaningful_issue_body(d)) < 20:
+                            continue
+                        l = item.get("labels") or default_labels_for_title(t, default_prio="P2")
                         res.append({"title": t, "description": d, "labels": l})
-                if res:
-                    return res
+                return res
         except Exception:
             _log.debug("ignored exception", exc_info=True)
             pass
@@ -421,15 +467,15 @@ def extract_findings_from_text(text):
 
         if is_finding and len(lines) > 1:
             desc = '\n'.join(lines[1:]).strip()
-            if len(desc) >= 20:
+            if len(meaningful_issue_body(desc)) >= 20:
                 if is_ponytail:
                     title_prefix = "" if cleaned_title.startswith('[') else "[PONYTAIL] "
-                    default_labels = "refactor,ponytail,P2"
                 else:
                     title_prefix = "" if cleaned_title.startswith('[') else "[SEC] "
-                    default_labels = "security,P2"
+                final_title = f"{title_prefix}{cleaned_title}"
+                default_labels = default_labels_for_title(final_title, default_prio="P2")
                 findings.append({
-                    "title": f"{title_prefix}{cleaned_title}",
+                    "title": final_title,
                     "description": desc,
                     "labels": default_labels
                 })

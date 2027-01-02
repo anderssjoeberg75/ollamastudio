@@ -209,7 +209,7 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_CODE_RUN` | `0` | Master switch for running commands. When it is off, Codex runs nothing, whatever the permission level. |
 | `OLLAMA_STUDIO_CODE_ALLOWLIST` | pytest, ruff, npm test… | Commands that run without asking. Extra arguments are allowed only if they are known-safe flags for that tool or positional arguments that tool accepts (existing paths in the workspace for pytest/flake8/ruff, `ruff check`, `unittest discover` or workspace modules, `./` packages for `go test`, test names for `cargo test`); `make`, `npm` and other tools get no extra arguments, and `@argfiles` are refused. Anything else asks first. End an entry with ` *` (e.g. `pytest *`) to allow any arguments. |
 | `OLLAMA_STUDIO_CODE_RUN_TIMEOUT` | `120` | Seconds per command (1–600). |
-| `OLLAMA_STUDIO_AGENTS` | `4` | How many review and vulnerability-scan agents run at the same time (1–8). Also under ⚙ Settings → Codex. Local Ollama serves parallel requests one after another unless `OLLAMA_NUM_PARALLEL` is raised, so higher values mainly help fast or cloud backends. |
+| `OLLAMA_STUDIO_AGENTS` | *(auto: 1–4)* | Maximum parallel review and vulnerability-scan agents (1–8). Also under ⚙ Settings → Codex. When unset, Studio picks a backend-aware default: 1 per configured local Ollama instance (since local Ollama serves requests serially unless `OLLAMA_NUM_PARALLEL` is raised in `ollama*.service`), 2 for `llama-server`, and 4 for cloud/OmniRoute gateways. |
 | `OLLAMA_STUDIO_CODE_STEPS` | `0` | Tool steps per run. `0` means unlimited; loop detection and **■ Stop** still apply. |
 | `OLLAMA_STUDIO_CODE_CTX` | `8192` | `num_ctx` for Codex. Without it, Ollama often uses 2048 and the agent loses its instructions. |
 | `OLLAMA_STUDIO_CODE_TEMP` | `0.2` | Temperature for Codex. |
@@ -580,7 +580,8 @@ API:
 
 ```text
 GET  /api/harness/skills                  → skill catalog
-POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills}
+GET  /api/harness/estimate                → pre-run call, token and duration estimate (?profile=standard&use_skeptic=0)
+POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills, min_confidence, strict_gate, use_skeptic, max_tokens, max_steps, timeout}
 GET  /api/harness/runs | /api/harness/run/<id>
 GET  /api/security/overview               → local security overview snapshot
 ```

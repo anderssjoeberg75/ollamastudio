@@ -4,12 +4,21 @@ Låter användaren schemalägga automatiska säkerhets- och ponytail-genomgånga
 av valda repon. Granskningen körs i bakgrunden via Codex-protokollet,
 och varje identifierat fynd sparas som ett Issue i repot (GitHub eller GitLab).
 """
+import ast
 import datetime
+import difflib
+import inspect
+import io
 import json
+import keyword
+import math
 import os
+import re
 import sqlite3
+import textwrap
 import threading
 import time
+import tokenize
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -19,7 +28,7 @@ from . import backends
 from . import config
 from .config import agent_parallelism
 from .config import (
-    _settings_lock, code_options,
+    _settings_lock, code_max_steps, code_options,
     code_workspace_root, prefs_all, setting_str, settings_set
 )
 from .logging_util import get_logger
@@ -30,7 +39,8 @@ from .codex.context import (
     code_result_cap, prune_convo
 )
 from .codex.gitlab import (
-    extract_findings_from_text, gitlab_create_issue, gitlab_fetch_repo
+    default_labels_for_title, extract_findings_from_text,
+    gitlab_create_issue, gitlab_fetch_repo, meaningful_issue_body
 )
 from .codex.github import (
     github_create_issue, github_fetch_repo, github_list_issues,
@@ -777,15 +787,19 @@ def _get_best_model_for_task(task_type, text="", labels="", base_url=None):
 SECURITY_AUDIT_PROMPT = (
     "Perform a complete security audit of the project according to the rules in .agents/skills/security-audit/SKILL.md.\n\n"
     "METHODOLOGY & REQUIREMENTS:\n"
-    "1. Examine the source code carefully with TOOL search and TOOL read_file.\n"
+    "1. Examine the production source code carefully with TOOL search and TOOL read_file.\n"
     "2. Review authentication, sessions, database queries, input sanitization, tokens, API keys and error messages.\n"
+    "   - Every finding MUST identify a concrete untrusted input source, data path and dangerous sink in production code.\n"
+    "   - NON-FINDINGS (NEVER report these): importing a standard module (`os`, `subprocess`, `socket`, etc.) without an exploitable sink; "
+    "test files (`tests/`, `test_*.py`, `*_test.py`, `*.test.js`, `conftest.py`) calling code with mock/test inputs (point to the production file if a real bug exists; only real hardcoded secrets in test files may be reported); "
+    "or findings whose vulnerability class (e.g. SSRF) does not match the mechanism described.\n"
     "3. FOR EACH INDIVIDUAL FINDING / VULNERABILITY: immediately invoke the tool TOOL create_issue with:\n"
     "   - title: \"[SEC-X] Descriptive title for this specific problem\"\n"
     "   - description: A complete and detailed remediation report formatted in markdown so anyone can solve the problem:\n"
     "       ### Location & Affected code\n"
     "       Exact file name, function and line number.\n"
     "       ### Problem & Security risk\n"
-    "       What the problem is, why it is a risk and the potential consequence.\n"
+    "       What the problem is, untrusted source -> data path -> dangerous sink, why it is a risk and the potential consequence.\n"
     "       ### Step-by-step remediation plan & Code examples\n"
     "       Exact instructions and full code examples (before/after) showing exactly how the code should change.\n"
     "       ### Acceptance criteria & Verification\n"
@@ -823,13 +837,17 @@ PONYTAIL_AUDIT_PROMPT = (
     "METHODOLOGY & REQUIREMENTS:\n"
     "1. Examine the source code carefully with TOOL tree {} and TOOL search / TOOL read_file.\n"
     "2. Identify places where the standard library can replace custom code, unnecessary abstractions/wrappers, unused code or excessive complexity (tags: delete, stdlib, native, reuse, yagni, shrink).\n"
+    "   - Before claiming any variable, import or function is unused, search for ALL occurrences across the file and repository and list them.\n"
+    "   - NON-FINDINGS (NEVER report these): `TODO`/`FIXME`/`deprecated` as a substring inside another word (e.g. 'Metodologia' or identifier `todo`), "
+    "in prose/checklists/regexes, in test names/docstrings checking deprecated code removal, or in active error handling recognizing provider 'deprecated' responses; "
+    "variables/lists that are read or iterated after assignment; proposals where Before and After code are identical; or changes that silently delete side-effecting calls.\n"
     "3. FOR EACH INDIVIDUAL FINDING / SIMPLIFICATION POINT: immediately invoke the tool TOOL create_issue with:\n"
     "   - title: \"[PONYTAIL-X] Descriptive title for the simplification\"\n"
     "   - description: A complete and detailed remediation report formatted in markdown so anyone can implement the simplification:\n"
     "       ### Location & Affected code\n"
     "       Exact file name, function and line number.\n"
     "       ### Problem & Over-engineering / Complexity\n"
-    "       Why this is unnecessary, over-engineered, duplicated or dead code and which simplification tag applies (delete/stdlib/native/reuse/yagni/shrink).\n"
+    "       Why this is unnecessary, over-engineered, duplicated or dead code, all verified usages found by search, and which simplification tag applies (delete/stdlib/native/reuse/yagni/shrink).\n"
     "       ### Step-by-step simplification plan & Code examples\n"
     "       Exact instructions and full code examples (before/after) showing how the code is removed or replaced with simpler/stdlib code.\n"
     "       ### Acceptance criteria & Verification\n"
@@ -841,7 +859,7 @@ PONYTAIL_AUDIT_PROMPT = (
 
 
 def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return_full_text=False, provider="",
-                              allow_edits=False, issue_sink=None, allow_issues=True):
+                              allow_edits=False, issue_sink=None, allow_issues=True, max_steps=None):
     """Kör ett granskningsvarv i bakgrunden och returnerar (antal_issues, felmeddelande).
 
     Granskningar ändrar aldrig koden; bara auto-fix-passet skickar allow_edits=True (Issue #127)."""
@@ -854,7 +872,11 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
     ctx = AgentRun(lambda ev: None, mode, headless=True,
                    policy={"git": False, "run": False, "edit": bool(allow_edits)})
     guard = RepeatGuard()
-    max_steps = 25
+    cfg_steps = code_max_steps()
+    if max_steps is None:
+        max_steps = cfg_steps if cfg_steps > 0 else 25
+    else:
+        max_steps = max(5, min(200, int(max_steps)))
     base = base_url or backends.select_optimal_backend()
 
     step = 0
@@ -945,8 +967,9 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                     method="POST",
                     headers={"Content-Type": "application/json"}
                 )
+            from .harness.engine import urlopen_with_backoff
             try:
-                with urllib.request.urlopen(req, timeout=300) as resp:
+                with urlopen_with_backoff(req, timeout=300, max_retries=2) as resp:
                     resp_obj = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
             except urllib.error.URLError as e:
                 setattr(ctx, "last_error", "Nätverks-/timeoutfel mot %s: %s" % (base, e))
@@ -972,7 +995,7 @@ def _run_single_headless_pass(prompt, model, project_slug, base_url=None, return
                     args = dict(call.get("args") or {})
                     title = args.get("title") or args.get("titel") or ""
                     desc = args.get("description") or args.get("desc") or ""
-                    labels = args.get("labels") or "security"
+                    labels = args.get("labels") or default_labels_for_title(title, default_prio="")
                     if issue_sink is not None:
                         ok, res = issue_sink.create(title, desc, labels=labels)
                     else:
@@ -1033,16 +1056,28 @@ def _review_skip(name):
     return name == ".git" or name in CODE_SKIP_DIRS
 
 
-def _source_weight(path, cap=5000):
-    """Antal filer under en sökväg (1 för en fil), utan vendor- och .git-kataloger (Issue #226)."""
+def _file_weight(filepath):
+    """Vikt för en enskild fil: 1 basenhet + 1 per 4 KB så att monolitfiler balanseras
+    mot många småfiler utan att ändra småfilers vikt (Issue #209)."""
+    try:
+        sz = os.path.getsize(filepath)
+    except OSError:
+        sz = 0
+    return 1 + max(0, sz) // 4096
+
+
+def _source_weight(path, cap=50000):
+    """Sammanlagd vikt under en sökväg, utan vendor- och .git-kataloger (Issue #226, #209)."""
     if os.path.isfile(path):
-        return 1
+        return _file_weight(path)
     n = 0
     for dirpath, dirnames, filenames in os.walk(path):
         dirnames[:] = [d for d in dirnames if not _review_skip(d)]
-        n += len([f for f in filenames if not _review_skip(f)])
-        if n >= cap:
-            break
+        for f in filenames:
+            if not _review_skip(f):
+                n += _file_weight(os.path.join(dirpath, f))
+                if n >= cap:
+                    return n
     return n
 
 
@@ -1090,6 +1125,399 @@ def _partition_repo(root, n):
     return [sorted(b[0]) for b in bins if b[0]]
 
 
+_KNOWN_EXTENSIONLESS_FILES = frozenset({
+    "dockerfile", "makefile", "jenkinsfile", "vagrantfile", "procfile",
+    "gemfile", "pipfile", ".env", ".htaccess", "sshd_config", "login.defs",
+})
+_PROSE_OR_DATA_EXTS = frozenset({
+    ".md", ".markdown", ".txt", ".rst", ".json", ".po", ".pot", ".csv", ".lock",
+})
+_KEYWORD_TITLE_RE = re.compile(r"\b(todos?|fixmes?|xxx|deprecated)\b", re.I)
+_FILE_REF_RE = re.compile(
+    r"(?<![:/\w])((?:[\w.-]+/)*[\w.-]+\.[A-Za-z][A-Za-z0-9]{0,7})\b"
+)
+_BEFORE_AFTER_RE = re.compile(
+    r"(?:before|före)\s*:?\s*(?:\*\*)?\s*```[^\n]*\n(.*?)```.*?"
+    r"(?:after|efter)\s*:?\s*(?:\*\*)?\s*```[^\n]*\n(.*?)```",
+    re.I | re.S,
+)
+
+
+def _extract_file_candidates(title, description=""):
+    import re
+    text = f"{title or ''}\n{description or ''}"
+    out = []
+    for m in _FILE_REF_RE.finditer(text):
+        cand = m.group(1).strip().strip("`'\".,:;()[]")
+        low = cand.lower()
+        # Filtrera bort vanliga modulattribut/metoduttryck som urllib.request, os.path, cursor.execute
+        if "/" not in cand and low.split(".")[-1] not in {
+            "py", "js", "ts", "jsx", "tsx", "mjs", "cjs", "vue", "svelte",
+            "go", "rs", "java", "kt", "kts", "swift", "c", "h", "cpp", "hpp", "cs",
+            "php", "rb", "pl", "sh", "bash", "zsh", "ps1", "bat",
+            "html", "htm", "css", "scss", "sql", "yml", "yaml", "toml", "ini", "cfg", "conf",
+            "json", "xml", "md", "rst", "txt", "tf", "bicep", "sol", "service", "rules", "po", "csv", "lock",
+            "production", "development", "local", "example",
+        }:
+            continue
+        if cand not in out:
+            out.append(cand)
+    for tok in re.findall(r"(?:[\w.-]+/)*[\w.-]+", text):
+        base = tok.rsplit("/", 1)[-1].lower()
+        if base in _KNOWN_EXTENSIONLESS_FILES and tok not in out:
+            out.append(tok)
+    return out
+
+
+def _is_test_path(path):
+    norm = path.replace("\\", "/").strip("/")
+    parts = [p.lower() for p in norm.split("/") if p]
+    if any(p in ("tests", "test", "__tests__", "spec", "specs") for p in parts[:-1]):
+        return True
+    base = parts[-1] if parts else ""
+    return (
+        base == "conftest.py"
+        or base.startswith("test_")
+        or "_test." in base
+        or ".test." in base
+        or ".spec." in base
+    )
+
+
+def _resolve_in_workspace(root, rel_cand):
+    if not root or not rel_cand:
+        return None
+    from .codex.safefs import is_safe_regular_file
+    root_real = os.path.realpath(root)
+    raw_join = os.path.join(root_real, rel_cand.lstrip("/"))
+    if is_safe_regular_file(root_real, raw_join):
+        return os.path.realpath(raw_join)
+    # Om bara basnamnet angavs (t.ex. evaluate.py), sök upp unik match i arbetsytan
+    if "/" not in rel_cand and "\\" not in rel_cand:
+        matches = []
+        for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not _review_skip(d)]
+            if rel_cand in filenames:
+                cand_full = os.path.join(dirpath, rel_cand)
+                if is_safe_regular_file(root_real, cand_full):
+                    matches.append(os.path.realpath(cand_full))
+                    if len(matches) > 3:
+                        break
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _extract_cited_lines(title, description=""):
+    import re
+    text = f"{title or ''}\n{description or ''}"
+    nums = [int(n) for n in re.findall(r"\b(?:line|lines|rad|rader)\s*:?\s*(\d{1,7})\b", text, re.I)]
+    nums += [int(n) for n in re.findall(r"\.[A-Za-z0-9]{1,6}:(\d{1,7})\b", text)]
+    return [n for n in nums if n > 0]
+
+
+def _has_keyword_in_code_comment(filepath, keywords, cited_lines, root=None):
+    from .codex.safefs import open_regular_text
+
+    ext = os.path.splitext(filepath)[1].lower()
+    if ext in _PROSE_OR_DATA_EXTS:
+        return False
+    try:
+        root_real = os.path.realpath(root) if root else os.path.dirname(os.path.realpath(filepath))
+        with open_regular_text(root_real, filepath) as fh:
+            src = fh.read(300000)
+    except OSError:
+        return False
+
+    kw_alts = "|".join(re.escape(k.rstrip("s")) + "s?" if k.lower().startswith(("todo", "fixme")) else re.escape(k)
+                       for k in keywords)
+    kw_re = re.compile(rf"\b(?:{kw_alts})\b", re.I)
+
+    def _line_ok(lineno):
+        return not cited_lines or any(abs(lineno - c) <= 3 for c in cited_lines)
+
+    if ext == ".py":
+        try:
+            for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+                if tok.type == tokenize.COMMENT and _line_ok(tok.start[0]) and kw_re.search(tok.string):
+                    return True
+        except (tokenize.TokenError, IndentationError):
+            pass
+        return False
+
+    for idx, line in enumerate(src.splitlines(), 1):
+        if not _line_ok(idx):
+            continue
+        stripped = re.sub(r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')""", '""', line)
+        comment = ""
+        for marker in ("//", "/*", "#"):
+            pos = stripped.find(marker)
+            if pos != -1:
+                comment = stripped[pos:]
+                break
+        if comment and kw_re.search(comment):
+            return True
+    return False
+
+
+def _python_unused_claim_is_actually_used(filepath, title, description, cited_lines, root=None):
+    """Returnerar True om ett 'unused'-påstående i en Python-fil är falskt (namnet läses i Load-läge
+    eller existerar inte alls som oanvänd tilldelning i filen) (Issue #332)."""
+    from .codex.safefs import is_safe_regular_file, open_regular_text
+
+    try:
+        root_real = os.path.realpath(root) if root else os.path.dirname(os.path.realpath(filepath))
+        with open_regular_text(root_real, filepath) as fh:
+            src = fh.read(300000)
+        tree = ast.parse(src)
+    except (OSError, SyntaxError):
+        return False
+
+    text = f"{title or ''}\n{description or ''}"
+    names = []
+    for pat in (
+        r"`([A-Za-z_]\w*)`",
+        r"(?:unused|oanvänd\w*)\s+(?:outer\s+|local\s+)?(?:variable|variabel|function|funktion|helper|import|list|lista|dict|method|metod|parameter|argument)?\s*['\"]?([A-Za-z_]\w*)['\"]?",
+        r"\b(?:variable|variabel|function|funktion|helper|list|lista|import)\s+['\"`]?([A-Za-z_]\w*)['\"`]?\s+(?:is|är|in)\b",
+    ):
+        for m in re.finditer(pat, text, re.I):
+            ident = m.group(1)
+            if (
+                ident not in keyword.kwlist
+                and ident.lower() not in {"unused", "outer", "local", "variable", "function", "helper", "import", "code", "in", "the", "file", "line", "todo_comment"}
+                and not ident.endswith(".py")
+                and ident not in names
+            ):
+                names.append(ident)
+
+    def _scope_bindings_and_loads(scope_node):
+        stores, loads = set(), set()
+
+        def _visit(node):
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    stores.add(child.name)
+                    # Propagera enbart fria closure-läsningar (ej skuggade av inre lokala variabler)
+                    inner_stores, inner_loads = _scope_bindings_and_loads(child)
+                    loads.update(inner_loads - inner_stores)
+                    continue
+                if isinstance(child, ast.Name):
+                    if isinstance(child.ctx, ast.Store):
+                        stores.add(child.id)
+                    elif isinstance(child.ctx, ast.Load):
+                        loads.add(child.id)
+                elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                    for alias in child.names:
+                        bound = alias.asname or alias.name.split(".")[0]
+                        if bound != "*":
+                            stores.add(bound)
+                elif isinstance(child, ast.arguments):
+                    for a in (child.posonlyargs + child.args + child.kwonlyargs):
+                        stores.add(a.arg)
+                    if child.vararg:
+                        stores.add(child.vararg.arg)
+                    if child.kwarg:
+                        stores.add(child.kwarg.arg)
+                _visit(child)
+
+        _visit(scope_node)
+        return stores, loads
+
+    scopes = [tree] + [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    scope_info = [(s, *_scope_bindings_and_loads(s)) for s in scopes]
+
+    if not names and cited_lines:
+        for n in ast.walk(tree):
+            lineno = getattr(n, "lineno", 0)
+            if any(abs(lineno - c) <= 2 for c in cited_lines):
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id not in names:
+                    names.append(n.id)
+                elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name not in names:
+                    names.append(n.name)
+
+    if not names:
+        return False
+
+    for ident in names:
+        defining_scopes = [(s, st, ld) for (s, st, ld) in scope_info if ident in st]
+        if not defining_scopes:
+            continue
+        if all(ident in ld for (_s, _st, ld) in defining_scopes):
+            return True
+        if root and any(isinstance(s, ast.Module) and ident not in ld for (s, _st, ld) in defining_scopes):
+            root_real = os.path.realpath(root)
+            self_real = os.path.realpath(filepath)
+            scanned = 0
+            stop_scan = False
+            for dirpath, dirnames, filenames in os.walk(root_real, followlinks=False):
+                if stop_scan:
+                    break
+                dirnames[:] = [d for d in dirnames if not _review_skip(d)]
+                for fn in filenames:
+                    if not fn.endswith(".py"):
+                        continue
+                    cand_path = os.path.join(dirpath, fn)
+                    if not is_safe_regular_file(root_real, cand_path):
+                        continue
+                    if os.path.realpath(cand_path) == self_real:
+                        continue
+                    scanned += 1
+                    if scanned > 200:
+                        stop_scan = True
+                        break
+                    try:
+                        with open_regular_text(root_real, cand_path) as fh:
+                            other_src = fh.read(200000)
+                        if ident not in other_src:
+                            continue
+                        other_tree = ast.parse(other_src)
+                        for node in ast.walk(other_tree):
+                            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == ident:
+                                return True
+                            if isinstance(node, ast.Attribute) and node.attr == ident:
+                                return True
+                            if isinstance(node, ast.ImportFrom) and any(a.name == ident for a in node.names):
+                                return True
+                    except (OSError, SyntaxError):
+                        continue
+        return False
+    return True
+
+
+_PURE_CALL_NAMES = frozenset({
+    "len", "bool", "int", "float", "str", "bytes", "list", "dict", "set", "frozenset", "tuple",
+    "range", "enumerate", "zip", "map", "filter", "sorted", "reversed", "min", "max", "sum",
+    "any", "all", "abs", "round", "isinstance", "issubclass", "getattr", "hasattr", "repr",
+    "append", "extend", "insert", "copy", "get", "items", "keys", "values",
+    "strip", "lstrip", "rstrip", "split", "splitlines", "join", "replace", "lower", "upper",
+    "startswith", "endswith", "format", "encode", "decode", "print",
+})
+
+
+def _silently_dropped_calls(before_code, after_code, prose_low):
+    import ast
+    import textwrap
+
+    def _calls(snippet):
+        try:
+            tree = ast.parse(textwrap.dedent(snippet))
+        except SyntaxError:
+            try:
+                indented = "\n".join("    " + ln for ln in textwrap.dedent(snippet).splitlines())
+                tree = ast.parse("def _wrap():\n" + indented)
+            except SyntaxError:
+                return None
+        names = set()
+        defined = {
+            n.name for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name != "_wrap"
+        }
+        for n in ast.walk(tree):
+            if isinstance(n, ast.Call):
+                fn = n.func.id if isinstance(n.func, ast.Name) else (n.func.attr if isinstance(n.func, ast.Attribute) else "")
+                if fn and fn not in _PURE_CALL_NAMES and fn not in defined:
+                    names.add(fn)
+        return names
+
+    b_calls = _calls(before_code)
+    a_calls = _calls(after_code)
+    if b_calls is None or a_calls is None:
+        return []
+    return sorted(fn for fn in (b_calls - a_calls) if fn.lower() not in prose_low)
+
+
+def _validate_issue_candidate(title, description, labels=None, root=None):
+    """Deterministiskt kvalitets- och brusfilter före issue-skapande (#327, #328, #331, #332).
+    Returnerar (ok, felmeddelande_om_ej_ok)."""
+    import re
+
+    title_str = str(title or "").strip()
+    desc_str = str(description or "").strip()
+    body_clean = meaningful_issue_body(desc_str)
+    if len(body_clean) < 15:
+        return False, "missing problem description – provide location, problem explanation and remediation"
+
+    file_cands = _extract_file_candidates(title_str, desc_str)
+    is_sectest = title_str.lower().startswith("[sectest")
+    has_endpoint = is_sectest and bool(re.search(r"(?:https?://\S+|\b(?:GET|POST|PUT|DELETE|PATCH)\s+/\S+)", f"{title_str}\n{desc_str}"))
+    if not file_cands and not has_endpoint:
+        return False, "missing file path – specify the exact affected file and line number"
+
+    # #332: Identiska Before/After-kodblock eller tyst borttagna funktionsanrop med sidoeffekter
+    ba = _BEFORE_AFTER_RE.search(desc_str)
+    if ba:
+        raw_before, raw_after = ba.group(1), ba.group(2)
+        norm_before = re.sub(r"\s+", " ", raw_before).strip()
+        norm_after = re.sub(r"\s+", " ", raw_after).strip()
+        if norm_before == norm_after:
+            return False, "before and after code blocks are identical"
+        prose_only = (title_str + "\n" + desc_str[:ba.start()] + "\n" + desc_str[ba.end():]).lower()
+        dropped = _silently_dropped_calls(raw_before, raw_after, prose_only)
+        if dropped:
+            return False, "proposal removes call(s) without explaining side effects: " + ", ".join(dropped)
+
+    low_title = title_str.lower()
+    comb = f"{title_str}\n{desc_str}"
+    cited_lines = _extract_cited_lines(title_str, desc_str)
+    eff_labels = str(labels or default_labels_for_title(title_str, default_prio="")).lower()
+    is_ponytail = low_title.startswith("[ponytail") or "ponytail" in eff_labels
+    is_security = (low_title.startswith("[sec") or "security" in eff_labels) and not is_ponytail
+
+    # #327: Ordträffar på TODO/FIXME/XXX/deprecated
+    kw_hits = _KEYWORD_TITLE_RE.findall(title_str)
+    if kw_hits and (is_ponytail or re.search(r"\b(remove|delete|clean|replace|ta\s+bort|rensa|unused|obsolete|stale)\b", low_title)):
+        if any(os.path.splitext(p)[1].lower() in _PROSE_OR_DATA_EXTS for p in file_cands):
+            return False, "keyword match, not a finding"
+        if root:
+            resolved = [p for p in (_resolve_in_workspace(root, c) for c in file_cands) if p]
+            if not resolved or not any(_has_keyword_in_code_comment(p, kw_hits, cited_lines, root=root) for p in resolved):
+                return False, "keyword match, not a finding"
+
+    # #328: Säkerhetsgranskning på testfiler, rena modulimporter eller fel klass
+    if is_security:
+        is_secret_leak = bool(re.search(
+            r"\b(hard[- ]?coded|committed\s+(?:secret|key|token|credential|password)|"
+            r"live\s+(?:api[_ -]?)?(?:key|token|secret)|exposed\s+(?:api[_ -]?)?(?:key|token|secret)|"
+            r"private[_ -]?key|api[_ -]?key\s*[:=]|secret[_ -]?key)\b",
+            comb,
+            re.I,
+        ))
+        if file_cands and all(_is_test_path(p) for p in file_cands) and not is_secret_leak:
+            return False, "security finding targets only test files – report the production file if vulnerable"
+
+        if re.search(
+            r"\bimports?\s+(?:the\s+)?`?(?:os|sys|subprocess|socket|shutil|tempfile|json|re|pathlib)`?(?:\s+module)?\b",
+            desc_str,
+            re.I,
+        ) and not re.search(
+            r"(?:\b(?:os|sys|subprocess|socket|shutil|tempfile|pathlib)\.\w+\s*\(|\b(?:system|popen|urlopen|Request|eval|exec|loads|execute|open|chmod|remove|unlink|rmtree|mktemp)\s*\(|shell\s*=\s*True)",
+            desc_str,
+        ):
+            return False, "importing a standard module without an exploitable sink is not a vulnerability"
+
+        if re.search(r"\b(?:ssrf|server[- ]side\s+request\s+forgery)\b", title_str, re.I):
+            has_net = bool(re.search(
+                r"\b(?:url|urls|http|https|urlopen|request|requests|fetch|axios|redirect|webhook|host|endpoint|socket|dns|metadata)\b",
+                desc_str,
+                re.I,
+            ))
+            has_cmd_only = bool(re.search(r"\b(?:arbitrary\s+system\s+commands?|os\s+commands?|command\s+injection)\b", desc_str, re.I))
+            if not has_net or (has_cmd_only and not re.search(r"\b(?:url|http|https|urlopen|fetch)\b", desc_str, re.I)):
+                return False, "finding class (SSRF) contradicts the described mechanism"
+
+    # #332: "unused"-påståenden för Python som i själva verket läses i Load-läge
+    if root and not kw_hits and re.search(
+        r"\b(?:unused|never\s+(?:used|read|called)|created\s+but\s+never\s+used|oanvänd\w*)\b",
+        comb,
+        re.I,
+    ):
+        py_files = [p for p in (_resolve_in_workspace(root, c) for c in file_cands if c.lower().endswith(".py")) if p]
+        if py_files and all(_python_unused_claim_is_actually_used(p, title_str, desc_str, cited_lines, root=root) for p in py_files):
+            return False, "claimed unused symbol is actually read in the code"
+
+    return True, ""
+
+
 class _IssueSink:
     """Gemensam issue-skapare för parallella agenter: samma fynd blir bara en issue,
     och redan öppna eller stängda issues med samma titel/fil skapas inte igen (Issue #227, #259)."""
@@ -1110,7 +1538,12 @@ class _IssueSink:
             self.disabled = True
             existing = []
         self.titles = [
-            (self._norm(i.get("title")), self._extract_paths(i.get("title"), i.get("description") or i.get("body") or ""))
+            (
+                self._norm(i.get("title")),
+                self._extract_paths(i.get("title"), i.get("description") or i.get("body") or ""),
+                self._extract_cwes(i.get("title"), i.get("description") or i.get("body") or ""),
+                _extract_cited_lines(i.get("title"), i.get("description") or i.get("body") or ""),
+            )
             for i in existing if isinstance(i, dict)
         ]
 
@@ -1128,26 +1561,44 @@ class _IssueSink:
             found = re.findall(r"[\w./-]+\.\w{1,5}", str(description))[:4]
         return frozenset(p.lower() for p in found)
 
-    def _seen(self, key, paths):
-        import difflib
-        for t, t_paths in self.titles:
+    @staticmethod
+    def _extract_cwes(title, description=""):
+        import re
+        text = f"{title or ''}\n{description or ''}"
+        return frozenset(re.findall(r"\bCWE[-_ ]?(\d{1,5})\b", text, flags=re.I))
+
+    def _seen(self, key, paths, cwes, lines=None):
+        lines = lines or []
+        for t, t_paths, t_cwes, t_lines in self.titles:
             if key == t:
                 return True
             if paths == t_paths and difflib.SequenceMatcher(None, key, t).ratio() >= 0.9:
+                return True
+            if paths and paths == t_paths and cwes and t_cwes and (cwes & t_cwes):
+                if lines and t_lines and min(abs(a - b) for a in lines for b in t_lines) > 25:
+                    continue
                 return True
         return False
 
     def create(self, title, description="", labels=None):
         if self.disabled:
             return False, "issue listing failed – not creating issues"
+        eff_labels = labels or default_labels_for_title(title, default_prio="")
+        valid, reason = _validate_issue_candidate(
+            title, description, labels=eff_labels, root=code_workspace_root()
+        )
+        if not valid:
+            return False, reason
         key = self._norm(title)
         paths = self._extract_paths(title, description)
-        entry = (key, paths)
+        cwes = self._extract_cwes(title, description)
+        lines = _extract_cited_lines(title, description)
+        entry = (key, paths, cwes, lines)
         with self.lock:
-            if not key or self._seen(key, paths):
+            if not key or self._seen(key, paths, cwes, lines):
                 return False, "duplicate of an issue already reported"
             self.titles.append(entry)
-        ok, res = _create_repo_issue(title, description, labels=labels, project_slug=self.project_slug,
+        ok, res = _create_repo_issue(title, description, labels=eff_labels, project_slug=self.project_slug,
                                      provider=self.provider)
         with self.lock:
             if ok:
@@ -1160,17 +1611,51 @@ class _IssueSink:
         return ok, res
 
 
+def _effective_squad_parallelism(model="", base_url=None):
+    kind = "ollama"
+    n_back = max(1, len(getattr(backends, "BACKENDS", None) or [1]))
+    m_low = str(model or "").lower()
+    if m_low.startswith(("omniroute:", "antigravity:", "claude:", "gemini:")):
+        kind = "cloud"
+    else:
+        try:
+            from .llama_bridge import detect_backend_type
+            if detect_backend_type(base_url or backends.select_optimal_backend()) == "llama_server":
+                kind = "llama_server"
+        except Exception:
+            pass
+    try:
+        return agent_parallelism(backend_kind=kind, num_backends=n_back)
+    except TypeError:
+        return agent_parallelism()
+
+
 def _run_review_squad(prompt, model, project_slug, base_url=None, provider="", status_cb=None):
-    """Kör granskningen som ett lag: en agent per del av repot, parallellt.
+    """Kör granskningen som ett lag: en agent per del av repot, parallellt, följt av ett
+    kort sammanhållande tvärpass när flera delar returnerar sammanfattningar (Issue #209).
     Returnerar (antal skapade issues, [fel])."""
     import contextvars
     from concurrent.futures import ThreadPoolExecutor
     root = code_workspace_root()
-    parts = _partition_repo(root, agent_parallelism()) if root else []
+    par = _effective_squad_parallelism(model=model, base_url=base_url)
+    parts = _partition_repo(root, par) if root else []
     if not parts:
         parts = [[]]
     sink = _IssueSink(project_slug, provider)
     total = len(parts)
+    active_lock = threading.Lock()
+    active_scopes = {}
+
+    def _emit_active():
+        if not status_cb:
+            return
+        with active_lock:
+            items = [f"agent {k}: {v}" for k, v in sorted(active_scopes.items())]
+        if items:
+            status_cb(
+                "%d/%d granskningsagenter aktiva i %s (%s)…"
+                % (len(items), total, project_slug, "; ".join(items)[:180])
+            )
 
     def scoped(i, paths):
         if not paths:
@@ -1179,22 +1664,78 @@ def _run_review_squad(prompt, model, project_slug, base_url=None, provider="", s
                 "cover the rest of the repository at the same time, so do not report findings outside "
                 "your scope:\n%s" % (i, total, "\n".join("- " + p for p in paths)))
 
+    def _steps_for_part(paths):
+        cfg = code_max_steps()
+        if cfg > 0:
+            return cfg
+        if not root or not paths:
+            return 25
+        weight = sum(_source_weight(os.path.join(root, p), cap=200) for p in paths)
+        return max(25, min(60, 18 + weight))
+
+    def _call_headless_pass(pass_prompt, steps):
+        params = inspect.signature(_run_single_headless_pass).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        kw = {"base_url": base_url, "provider": provider, "issue_sink": sink}
+        if has_var_kw or "return_full_text" in params:
+            kw["return_full_text"] = True
+        if has_var_kw or "max_steps" in params:
+            kw["max_steps"] = steps
+        return _run_single_headless_pass(pass_prompt, model, project_slug, **kw)
+
+    def _worker(i, paths):
+        scope_label = ", ".join(paths[:2]) + ("…" if len(paths) > 2 else "") if paths else "all"
+        with active_lock:
+            active_scopes[i] = scope_label
+        _emit_active()
+        try:
+            return _call_headless_pass(scoped(i, paths), _steps_for_part(paths))
+        finally:
+            with active_lock:
+                active_scopes.pop(i, None)
+            _emit_active()
+
     if status_cb:
         status_cb("%d granskningsagenter arbetar parallellt i %s…" % (total, project_slug))
     with ThreadPoolExecutor(max_workers=total) as pool:
-        futures = [pool.submit(contextvars.copy_context().run, _run_single_headless_pass,
-                               scoped(i, paths), model, project_slug, base_url=base_url,
-                               provider=provider, issue_sink=sink)
+        futures = [pool.submit(contextvars.copy_context().run, _worker, i, paths)
                    for i, paths in enumerate(parts, 1)]
         errors = []
+        summaries = []
         for i, fut in enumerate(futures, 1):
             try:
                 res = fut.result()
                 err = res[1] if isinstance(res, tuple) and len(res) > 1 else None
+                txt = res[2] if isinstance(res, tuple) and len(res) > 2 else ""
+                if txt and str(txt).strip():
+                    summaries.append((i, parts[i - 1], str(txt).strip()[:1500]))
             except Exception as e:
                 err = str(e)
             if err:
-                errors.append("agent %d: %s" % (i, err))
+                errors.append("[agent %d/%d] %s" % (i, total, err))
+
+    if total > 1 and len(summaries) >= 2:
+        if status_cb:
+            status_cb("Kör sammanhållande tvärkontroll mellan %d delar i %s…" % (len(summaries), project_slug))
+        notes = "\n\n".join(
+            f"--- Agent {idx} ({', '.join(ps[:4])}) ---\n{sm}" for idx, ps, sm in summaries
+        )
+        synth_prompt = (
+            prompt
+            + "\n\nCROSS-PARTITION SYNTHESIS PASS:\n"
+            "The repository was reviewed in separate partitions. Read the partition summaries below and "
+            "verify ONLY cross-boundary issues that span two or more partitions (for example untrusted data "
+            "passing from routes/web into database/command modules). Do not repeat single-file issues already filed.\n\n"
+            + notes
+        )
+        try:
+            s_res = _call_headless_pass(synth_prompt, 12)
+            s_err = s_res[1] if isinstance(s_res, tuple) and len(s_res) > 1 else None
+            if s_err:
+                errors.append("[synthesis] %s" % s_err)
+        except Exception as e:
+            errors.append("[synthesis] %s" % e)
+
     return sink.count, errors
 
 

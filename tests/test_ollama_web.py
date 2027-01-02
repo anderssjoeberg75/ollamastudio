@@ -897,15 +897,16 @@ class TestCodeAssistant(_DBTest):
 
     def test_run_allowlist(self):
         # Godtycklig kod som argument kräver ett uttryckligt "*" i posten (Issue #189).
+        py = os.path.basename(sys.executable) or "python3"
         w.settings_set({"code_run_enabled": True,
-                        "code_run_allowlist": "python -c\npytest"})
-        self.assertFalse(w.code_run_allowed('python -c "print(1)"'))
-        w.settings_set({"code_run_allowlist": "python -c *\npytest"})
+                        "code_run_allowlist": f"{py} -c\npytest"})
+        self.assertFalse(w.code_run_allowed(f'{py} -c "print(1)"'))
+        w.settings_set({"code_run_allowlist": f"{py} -c *\npytest"})
         self.assertTrue(w.code_run_enabled())
-        self.assertTrue(w.code_run_allowed('python -c "print(1)"'))
+        self.assertTrue(w.code_run_allowed(f'{py} -c "print(1)"'))
         self.assertFalse(w.code_run_allowed("rm -rf /"))       # inte tillåtet
         self.assertFalse(w.code_run_allowed("pytest; rm x"))    # shell-meta blockeras
-        ok, out = w.run_command('python -c "print(2+2)"')
+        ok, out = w.run_command(f'{py} -c "print(2+2)"')
         self.assertTrue(ok)
         self.assertIn("4", out)
 
@@ -1866,7 +1867,8 @@ class TestTraining(_DBTest):
         while not os.path.exists(pidfile) and time.time() < deadline:
             time.sleep(0.05)
         self.assertTrue(os.path.exists(pidfile), "barnet startade aldrig")
-        child_pid = int(open(pidfile).read().strip())
+        with open(pidfile, encoding="utf-8") as pfh:
+            child_pid = int(pfh.read().strip())
         self.assertTrue(job.stop())
         end_wait = time.time() + 10
         while job.running() and time.time() < end_wait:
@@ -1877,6 +1879,14 @@ class TestTraining(_DBTest):
             try:
                 os.kill(child_pid, 0)
             except ProcessLookupError:
+                gone = True
+                break
+            try:
+                with open(f"/proc/{child_pid}/stat", encoding="utf-8") as sfh:
+                    if sfh.read().rsplit(")", 1)[-1].split()[0] == "Z":
+                        gone = True
+                        break
+            except OSError:
                 gone = True
                 break
             time.sleep(0.1)

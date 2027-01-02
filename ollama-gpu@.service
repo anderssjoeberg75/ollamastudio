@@ -45,6 +45,8 @@ Environment="OLLAMA_ORIGINS=http://127.0.0.1:8080,http://localhost:8080"
 # så att nya modeller alltid får 100% av grafikkortets VRAM utan att spilla till CPU.
 Environment=OLLAMA_MAX_LOADED_MODELS=1
 # Dedikera minnesbuffertarna till 1 parallell sekvens för att spara VRAM.
+# Höj till t.ex. OLLAMA_NUM_PARALLEL=2 om grafikkortet har ledigt VRAM och du vill
+# att parallella gransknings-/harness-agenter (OLLAMA_STUDIO_AGENTS) ska svaras samtidigt.
 Environment=OLLAMA_NUM_PARALLEL=1
 # Håll modellen i minnet i 15 minuter för snabb respons under aktiv användning.
 Environment=OLLAMA_KEEP_ALIVE=15m

@@ -405,6 +405,13 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                 from studio.harness.skills import list_skills, SOURCES, UPSTREAM_REPO, UPSTREAM_COMMIT
                 return self._send_json({"ok": True, "skills": list_skills(), "sources": SOURCES,
                                         "source": UPSTREAM_REPO, "commit": UPSTREAM_COMMIT})
+            if path == "/api/harness/estimate":
+                q = urllib.parse.parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+                prof = (q.get("profile", ["standard"])[0] or "standard").strip()
+                skep_raw = q.get("use_skeptic", [None])[0]
+                use_skeptic = None if skep_raw in (None, "") else str(skep_raw).lower() in ("1", "true", "yes", "on")
+                from studio.harness import estimate_harness_run
+                return self._send_json({"ok": True, "estimate": estimate_harness_run(prof, use_skeptic=use_skeptic)})
             if path == "/api/harness/runs":
                 from studio.harness import list_harness_runs
                 return self._send_json({"ok": True, "runs": list_harness_runs()})
@@ -601,6 +608,12 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
             min_confidence = data.get("min_confidence", 0.60)
             strict_gate = data.get("strict_gate", False)
             strict_gate = strict_gate if isinstance(strict_gate, bool) else str(strict_gate).lower() in ("1", "true", "yes", "on")
+            raw_skeptic = data.get("use_skeptic")
+            use_skeptic = None if raw_skeptic is None else (
+                raw_skeptic if isinstance(raw_skeptic, bool) else str(raw_skeptic).lower() in ("1", "true", "yes", "on")
+            )
+            max_tokens = data.get("max_tokens", 0)
+            max_steps = data.get("max_steps", 0)
             llm_timeout = data.get("timeout", data.get("llm_timeout", 180))
             from studio.harness.engine import HARNESS_PROVIDERS
             if provider not in HARNESS_PROVIDERS:
@@ -619,7 +632,10 @@ class Handler(ModelRoutes, ChatRoutes, CodexRoutes, TrainRoutes, BaseHandler):
                     provider=provider,
                     min_confidence=min_confidence,
                     strict_gate=strict_gate,
-                    llm_timeout=llm_timeout
+                    llm_timeout=llm_timeout,
+                    use_skeptic=use_skeptic,
+                    max_tokens=max_tokens,
+                    max_steps=max_steps,
                 )
             except (ValueError, TypeError, OverflowError) as e:
                 return self._send_json({"error": str(e)}, 400)

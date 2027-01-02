@@ -161,12 +161,20 @@ def build_exploit_chains(findings: List[Dict[str, Any]]) -> List[Dict[str, Any]]
                     except (TypeError, ValueError):
                         return 0.0
 
+                found_by = []
+                for fb_list in (src.get("found_by"), tgt.get("found_by")):
+                    items = fb_list if isinstance(fb_list, (list, tuple)) else ([fb_list] if fb_list else [])
+                    for who in items:
+                        if who and who not in found_by:
+                            found_by.append(str(who))
+
                 chain_finding = {
                     "id": chain_id,
                     "title": f"[EXPLOIT CHAIN] {rule['combined_impact']} ({src.get('file', 'N/A')} -> {tgt.get('file', 'N/A')})",
                     "severity": cvss["severity"],
                     "cwe": rule["combined_cwe"],
                     "cvss": dict(cvss),
+                    "found_by": found_by or ["Exploit Chain Builder"],
                     "vvs_validation": {"calculated_confidence": min(_link_conf(src), _link_conf(tgt))},
                     "file": f"{src.get('file', 'N/A')} -> {tgt.get('file', 'N/A')}",
                     "line": src.get("line", 1),

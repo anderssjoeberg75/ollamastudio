@@ -95,7 +95,94 @@ def _pick_ollama_model(base, requested_model=None):
         if best:
             return best
         return installed[0]
-    return setting_str("default_model", "") or "gemma4:12b"
+    try:
+        dm = setting_str("default_model")
+    except Exception:
+        dm = ""
+    return dm or "gemma4:12b"
+
+
+def urlopen_with_backoff(req, timeout=180, max_retries=3):
+    """Öppna HTTP-request med exponentiell backoff vid HTTP 429 / tillfälliga 502-504 (Issue #209)."""
+    import math
+    import urllib.error
+    delay = 0.5
+    for attempt in range(max_retries + 1):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (429, 502, 503, 504) or attempt >= max_retries:
+                raise
+            wait = delay
+            ra = exc.headers.get("Retry-After") if exc.headers else None
+            try:
+                exc.close()
+            except Exception:
+                pass
+            if ra is not None:
+                try:
+                    parsed_ra = float(ra)
+                    if math.isfinite(parsed_ra):
+                        wait = max(0.01, min(15.0, parsed_ra))
+                except (TypeError, ValueError):
+                    pass
+            time.sleep(wait)
+            delay = min(15.0, delay * 2.0)
+
+
+_urlopen_with_backoff = urlopen_with_backoff
+
+
+def _harness_parallel_workers(job_count):
+    """Välj antal parallella arbetare efter aktiv backend om användaren inte låst värdet (Issue #209)."""
+    from .. import omniroute_bridge
+    kind = "ollama"
+    n_back = max(1, len(getattr(backends, "BACKENDS", None) or [1]))
+    if omniroute_bridge.omniroute_enabled():
+        kind = "cloud"
+    else:
+        try:
+            from ..llama_bridge import detect_backend_type
+            base = backends.select_optimal_backend()
+            if detect_backend_type(base) == "llama_server":
+                kind = "llama_server"
+        except Exception:
+            pass
+    try:
+        cap = agent_parallelism(backend_kind=kind, num_backends=n_back)
+    except TypeError:
+        cap = agent_parallelism()
+    return max(1, min(int(cap or 1), max(1, int(job_count or 1))))
+
+
+def estimate_harness_run(profile="standard", unit_count=None, use_skeptic=None):
+    """Beräkna förhandsuppskattning av LLM-anrop, tokens och tid innan körning (Issue #209)."""
+    prof = str(profile or "standard").strip().lower()
+    if prof not in ("quick", "standard", "deep"):
+        prof = "standard"
+    max_units = 8 if prof == "quick" else (18 if prof == "standard" else 35)
+    units = min(max_units, max(1, int(unit_count))) if unit_count else max_units
+    hunters_per_unit = 1 if prof == "quick" else (2 if prof == "standard" else 4)
+    skeptic = (prof == "deep") if use_skeptic is None else bool(use_skeptic)
+    hunt_calls = units * hunters_per_unit
+    est_candidates = max(2, round(units * (0.35 if prof == "quick" else (0.55 if prof == "standard" else 0.75))))
+    val_calls = est_candidates * (2 if skeptic else 1)
+    total_calls = hunt_calls + val_calls
+    tokens_per_call = 3200 if prof == "quick" else (4200 if prof == "standard" else 5200)
+    est_tokens = total_calls * tokens_per_call
+    workers = _harness_parallel_workers(total_calls)
+    sec_low = max(10, round((total_calls / max(1, workers)) * 4))
+    sec_high = max(sec_low + 15, round((total_calls / max(1, workers)) * 12))
+    return {
+        "profile": prof,
+        "units": units,
+        "hunters_per_unit": hunters_per_unit,
+        "use_skeptic": skeptic,
+        "estimated_calls": total_calls,
+        "estimated_tokens": est_tokens,
+        "workers": workers,
+        "estimated_seconds_range": [sec_low, sec_high],
+    }
 
 
 def _llm_chat(prompt, system_prompt="You are a professional security researcher.", model=None, timeout=180, json_mode=False):
@@ -121,7 +208,7 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
             body = json.dumps(payload).encode("utf-8")
             headers = dict(omniroute_bridge._headers(), **{"Content-Type": "application/json"})
             req = urllib.request.Request(req_url, data=body, headers=headers)
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen_with_backoff(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
                 tokens = data.get("usage", {}).get("total_tokens", 0)
                 if not tokens:
@@ -148,7 +235,7 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
             }
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _urlopen_with_backoff(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
                 tokens = data.get("usage", {}).get("total_tokens", 0)
                 if not tokens:
@@ -168,7 +255,7 @@ def _llm_chat(prompt, system_prompt="You are a professional security researcher.
                 payload["format"] = "json"
             body = json.dumps(payload).encode("utf-8")
             req = urllib.request.Request(req_url, data=body, headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(req, timeout=max(timeout or 180, 180)) as resp:
+            with _urlopen_with_backoff(req, timeout=max(timeout or 180, 180)) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
                 eval_count = data.get("eval_count", 0) + data.get("prompt_eval_count", 0)
                 if not eval_count:
@@ -458,15 +545,31 @@ def _conf_pct(cand):
 
 
 def _same_finding(a, b):
-    """Två agenters fynd i samma fil beskriver samma sak om CWE och rad stämmer, eller titeln är nästan lika."""
+    """Två agenters fynd i samma fil beskriver samma sak om CWE och rad/sink stämmer,
+    eller titeln är nästan lika utan motstridiga CWE-klasser (Issue #209)."""
     import difflib
     cwe = lambda x: "".join(re.findall(r"\d+", str(x.get("cwe") or "")))[:6]
-    near = abs(_safe_line(a.get("line")) - _safe_line(b.get("line"))) <= 5
-    if cwe(a) and cwe(a) == cwe(b) and near:
-        return True
-    ta = re.sub(r"\W+", " ", str(a.get("title") or "").lower()).strip()
-    tb = re.sub(r"\W+", " ", str(b.get("title") or "").lower()).strip()
-    return bool(ta and tb) and difflib.SequenceMatcher(None, ta, tb).ratio() >= 0.85
+    ca, cb = cwe(a), cwe(b)
+    la, lb = _safe_line(a.get("line")), _safe_line(b.get("line"))
+    dist = abs(la - lb) if (la and lb) else 0
+
+    def _clean_title(x):
+        raw = re.sub(r"^\[[a-z]+-[\w]+\]\s*", "", str(x.get("title") or "").strip(), flags=re.I)
+        return re.sub(r"\W+", " ", raw.lower()).strip()
+
+    ta, tb = _clean_title(a), _clean_title(b)
+    ratio = difflib.SequenceMatcher(None, ta, tb).ratio() if (ta and tb) else 0.0
+
+    if ca and cb and ca != cb:
+        return dist <= 3 and ratio >= 0.92
+    if ca and ca == cb:
+        if (la and lb and dist <= 12) or (not (la and lb) and ratio >= 0.60):
+            return True
+        sa = str(a.get("source_to_sink") or "").split("->")[-1].strip().lower()
+        sb = str(b.get("source_to_sink") or "").split("->")[-1].strip().lower()
+        if sa and len(sa) >= 4 and sa == sb:
+            return True
+    return bool(ta and tb) and ratio >= 0.85
 
 
 _SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
@@ -478,10 +581,13 @@ _WORKSPACE_PROJECTS = ("", "current", "local", "local-workspace", "workspace")
 
 
 class VulnerabilityHarnessRunner(threading.Thread):
+    _DB_SYNC_MIN_INTERVAL = 0.4
+
     def __init__(self, run_id, project, profile="standard", target_dir=None, create_issues=False,
                  use_skills=True, extra_skills=None, send_email=False, email_to="",
                  apply_all_skills=None, provider="github",
-                 min_confidence=0.60, strict_gate=False, llm_timeout=180, branch=""):
+                 min_confidence=0.60, strict_gate=False, llm_timeout=180, branch="",
+                 use_skeptic=None, max_tokens=0, max_steps=0):
         super().__init__(daemon=True)
         provider = (provider or "github").strip().lower()
         if provider not in HARNESS_PROVIDERS:
@@ -489,9 +595,23 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.provider = provider
         self.branch = (branch or "").strip()
         self._lock = threading.Lock()          # parallella agenter delar räknare och skill-statistik
+        self._db_sync_lock = threading.Lock()
+        self._last_db_sync = 0.0
         self.run_id = run_id
         self.project = project
         self.profile = profile
+        self.use_skeptic = (profile == "deep") if use_skeptic is None else bool(use_skeptic)
+        try:
+            self.max_tokens = 0 if isinstance(max_tokens, bool) else max(0, int(max_tokens or 0))
+        except (TypeError, ValueError):
+            self.max_tokens = 0
+        try:
+            self.max_steps = 0 if isinstance(max_steps, bool) else max(0, int(max_steps or 0))
+        except (TypeError, ValueError):
+            self.max_steps = 0
+        self.llm_steps = 0
+        self.budget_reached = False
+        self.active_agents = {}
         self.target_dir = validate_target_dir(target_dir)
         self.create_issues = create_issues
         self.send_email = send_email
@@ -545,49 +665,104 @@ class VulnerabilityHarnessRunner(threading.Thread):
     def _add_tokens(self, n):
         with self._lock:
             self.tokens_used += n or 0
+            if self.max_tokens > 0 and self.tokens_used >= self.max_tokens:
+                self.budget_reached = True
 
-    def _log(self, msg):
+    def _claim_llm_step(self):
+        """Returnerar True om ett nytt LLM-steg ryms inom taket, annars False (Issue #209)."""
+        with self._lock:
+            if self.budget_reached:
+                return False
+            if self.max_tokens > 0 and self.tokens_used >= self.max_tokens:
+                self.budget_reached = True
+                return False
+            if self.max_steps > 0 and self.llm_steps >= self.max_steps:
+                self.budget_reached = True
+                return False
+            self.llm_steps += 1
+            return True
+
+    def _agent_enter(self, key, description):
+        with self._lock:
+            self.active_agents[key] = description
+
+    def _agent_exit(self, key):
+        with self._lock:
+            self.active_agents.pop(key, None)
+
+    def _log(self, msg, role=None, force_sync=False):
         timestamp = time.strftime("%H:%M:%S")
-        entry = f"[{timestamp}] {msg}"
-        self.log_lines.append(entry)
-        log.info("[Harness %s] %s", self.run_id, msg)
-        self._sync_db()
-
-    def _sync_db(self):
-        with _settings_lock:
-            conn = sqlite3.connect(config.DB_PATH)
+        prefix = f"[{role}] " if role else ""
+        entry = f"[{timestamp}] {prefix}{msg}"
+        with self._lock:
+            self.log_lines.append(entry)
+        log.info("[Harness %s] %s%s", self.run_id, prefix, msg)
+        if force_sync:
             try:
-                dur_sec = max(0.0, time.time() - getattr(self, "start_time", time.time()))
-                report_data = {
-                    "coverage_units": self.coverage_units,
-                    "candidates": self.candidates,
-                    "confirmed": self.confirmed,
-                    "rejected": self.rejected,
-                    "skills_used": self.skills_used,
-                    "skills_enabled": self.use_skills,
-                    "extra_skills": self.extra_skills,
-                    "skills_mode": "all" if self.apply_all_skills else ("selected" if self.use_skills else "off"),
-                    "skills_available": self.skills_available,
-                    "skills_unmatched": sorted(self.skill_rotation_pool or []),
-                    "duration_seconds": round(dur_sec, 2),
-                    "duration_formatted": self._format_duration(dur_sec)
-                }
-                conn.execute(
-                    "UPDATE vulnerability_harness_runs SET "
-                    "status = ?, stage = ?, progress = ?, "
-                    "candidates_count = ?, confirmed_count = ?, rejected_count = ?, "
-                    "tokens_used = ?, report_json = ?, log = ? WHERE run_id = ?",
-                    (
-                        self.status, self.stage, self.progress,
-                        len(self.candidates), len(self.confirmed), len(self.rejected),
-                        self.tokens_used, json.dumps(report_data), "\n".join(self.log_lines), self.run_id
+                self._sync_db(force=True)
+            except TypeError:
+                self._sync_db()
+        else:
+            self._sync_db()
+
+    def _sync_db(self, force=False):
+        now = time.monotonic()
+        if not force and (now - self._last_db_sync) < self._DB_SYNC_MIN_INTERVAL:
+            return
+        if not self._db_sync_lock.acquire(blocking=force):
+            return
+        try:
+            now = time.monotonic()
+            if not force and (now - self._last_db_sync) < self._DB_SYNC_MIN_INTERVAL:
+                return
+            self._last_db_sync = now
+            with self._lock:
+                active_snap = list(self.active_agents.values())
+                log_snap = "\n".join(self.log_lines)
+                tok_snap = self.tokens_used
+                steps_snap = self.llm_steps
+                budget_snap = self.budget_reached
+            with _settings_lock:
+                conn = sqlite3.connect(config.DB_PATH)
+                try:
+                    dur_sec = max(0.0, time.time() - getattr(self, "start_time", time.time()))
+                    report_data = {
+                        "coverage_units": self.coverage_units,
+                        "candidates": self.candidates,
+                        "confirmed": self.confirmed,
+                        "rejected": self.rejected,
+                        "skills_used": self.skills_used,
+                        "skills_enabled": self.use_skills,
+                        "extra_skills": self.extra_skills,
+                        "skills_mode": "all" if self.apply_all_skills else ("selected" if self.use_skills else "off"),
+                        "skills_available": self.skills_available,
+                        "skills_unmatched": sorted(self.skill_rotation_pool or []),
+                        "active_agents": active_snap,
+                        "active_agents_count": len(active_snap),
+                        "llm_steps": steps_snap,
+                        "budget_reached": budget_snap,
+                        "use_skeptic": self.use_skeptic,
+                        "duration_seconds": round(dur_sec, 2),
+                        "duration_formatted": self._format_duration(dur_sec)
+                    }
+                    conn.execute(
+                        "UPDATE vulnerability_harness_runs SET "
+                        "status = ?, stage = ?, progress = ?, "
+                        "candidates_count = ?, confirmed_count = ?, rejected_count = ?, "
+                        "tokens_used = ?, report_json = ?, log = ? WHERE run_id = ?",
+                        (
+                            self.status, self.stage, self.progress,
+                            len(self.candidates), len(self.confirmed), len(self.rejected),
+                            tok_snap, json.dumps(report_data), log_snap, self.run_id
+                        )
                     )
-                )
-                conn.commit()
-            except Exception as e:
-                log.debug("DB sync failed: %s", e)
-            finally:
-                conn.close()
+                    conn.commit()
+                except Exception as e:
+                    log.debug("DB sync failed: %s", e)
+                finally:
+                    conn.close()
+        finally:
+            self._db_sync_lock.release()
 
     def run(self):
         self.start_time = time.time()
@@ -611,14 +786,14 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 ok_fetch, msg_fetch, fetched_dir = self._fetch_project()
                 if not ok_fetch or not fetched_dir:
                     self.status = "error"
-                    self._log(f"ERROR: Could not clone or fetch repo: {msg_fetch}")
+                    self._log(f"ERROR: Could not clone or fetch repo: {msg_fetch}", force_sync=True)
                     return
                 target_path = fetched_dir
                 self._log(f"Repository cloned/synced to server disk: {target_path}")
             elif not target_path and not os.path.isabs(proj) and proj.lower() not in _WORKSPACE_PROJECTS:
                 # Ett uttryckligt valt projekt utan sökväg får aldrig tyst bli arbetsytan (Issue #198).
                 self.status = "error"
-                self._log(f"ERROR: '{proj}' is not a repository path (expected owner/repo).")
+                self._log(f"ERROR: '{proj}' is not a repository path (expected owner/repo).", force_sync=True)
                 return
 
             if not target_path:
@@ -627,7 +802,7 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
             if not target_path or not os.path.exists(target_path):
                 self.status = "error"
-                self._log("ERROR: No valid target directory available.")
+                self._log("ERROR: No valid target directory available.", force_sync=True)
                 return
 
             self._log(f"Audit target directory: {target_path}")
@@ -733,9 +908,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
             self._finalize_reporting(target_path)
         except Exception as e:
             self.status = "error"
-            self._log(f"Unexpected error in harness: {e}")
+            self._log(f"Unexpected error in harness: {e}", force_sync=True)
             log.exception("Harness failed")
         finally:
+            try:
+                self._sync_db(force=True)
+            except TypeError:
+                self._sync_db()
             with _settings_lock:
                 conn = sqlite3.connect(config.DB_PATH)
                 try:
@@ -768,7 +947,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
         self.progress = 100
         self.duration_seconds = max(0.0, time.time() - getattr(self, "start_time", time.time()))
         total_dur = self._format_duration(self.duration_seconds)
-        self._log(f"Harness completed in {total_dur}! Confirmed findings: {len(self.confirmed)}, Rejected false positives: {len(self.rejected)}.")
+        self._log(
+            f"Harness completed in {total_dur}! Confirmed findings: {len(self.confirmed)}, Rejected false positives: {len(self.rejected)}.",
+            force_sync=True,
+        )
 
     def _collect_source_files(self, root_dir):
         exts = {".py", ".js", ".ts", ".jsx", ".tsx", ".go", ".rs", ".java", ".php", ".rb", ".cs", ".c", ".cpp", ".html", ".sh", ".json", ".sql"}
@@ -1036,19 +1218,26 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
         def _hunt(job):
             u, label, focus, prompt, skill_names, has_skills = job
-            sys_prompt = system_prompt + f"\n\nAGENT ROLE: {label}\n" + (focus or
-                f"Concentrate on the assigned attack class ({u['attack_class']}) for this file.")
-            resp, tok = _llm_chat(prompt, system_prompt=sys_prompt, model="auto/best-coding",
-                                  timeout=max(self.llm_timeout, 75))
-            self._add_tokens(tok)
+            if not self._claim_llm_step():
+                return []
+            ag_key = f"vdh:{u.get('unit_id') or u.get('path', 'unit')}:{label}"
+            self._agent_enter(ag_key, f"{label} -> {u.get('path', '')}")
+            try:
+                sys_prompt = system_prompt + f"\n\nAGENT ROLE: {label}\n" + (focus or
+                    f"Concentrate on the assigned attack class ({u.get('attack_class', '')}) for this file.")
+                resp, tok = _llm_chat(prompt, system_prompt=sys_prompt, model="auto/best-coding",
+                                      timeout=max(self.llm_timeout, 75))
+                self._add_tokens(tok)
+            finally:
+                self._agent_exit(ag_key)
             parsed = self._extract_json(resp)
             found = []
             for item in _normalize_vdh_items(parsed):
                 if not (isinstance(item, dict) and item.get("title") and item.get("problem")):
                     continue
-                item["file"] = u["path"]
+                item["file"] = u.get("path", "")
                 item["line"] = _safe_line(item.get("line"))
-                item["unit_id"] = u["unit_id"]
+                item["unit_id"] = u.get("unit_id", "")
                 item["found_by"] = [label]
                 if u.get("seed"):
                     item["scanner_seed"] = u["seed"]["source"]
@@ -1062,12 +1251,14 @@ class VulnerabilityHarnessRunner(threading.Thread):
             return found
 
         from concurrent.futures import ThreadPoolExecutor
-        workers = max(1, min(agent_parallelism(), len(jobs) or 1))
+        workers = _harness_parallel_workers(len(jobs) or 1)
         per_unit = len(_hunter_lenses("", self.profile))
         self._log(f"VDH: {len(jobs)} hunter-agent runs ({per_unit} specialist(s) per file), "
-                  f"{workers} in parallel.")
+                  f"{workers} in parallel.", force_sync=True)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(_hunt, jobs))
+        if self.budget_reached:
+            self._log("Token/step budget cap reached during VDH — concluding hunt cleanly with findings gathered so far.", force_sync=True)
 
         # Slå ihop fynd som flera agenter hittat i samma fil; behåll högsta allvarlighetsgrad.
         for found in results:
@@ -1086,8 +1277,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
                         twin[k] = item[k]
         for i, c in enumerate(candidates, 1):
             c["id"] = f"CAND-{i}"
-            agree = f" (found by {len(c['found_by'])} agents)" if len(c["found_by"]) > 1 else ""
-            self._log(f"VDH candidate detected in {c['file']}: {c.get('title')}{agree}")
+            roles_str = ", ".join(c.get("found_by") or [])
+            agree = f" (found by {len(c['found_by'])} agents: {roles_str})" if len(c.get("found_by") or []) > 1 else ""
+            lead_role = (c.get("found_by") or ["VDH"])[0]
+            self._log(f"VDH candidate detected in {c['file']}: {c.get('title')}{agree}", role=lead_role)
 
         return candidates
 
@@ -1132,11 +1325,17 @@ class VulnerabilityHarnessRunner(threading.Thread):
             except Exception as e:
                 self._log(f"SecuritySkills validation guidance unavailable: {e}")
 
-        deep = self.profile == "deep"
+        use_skeptic = self.use_skeptic
         skeptic_prompt = system_prompt + SKEPTIC_ADDENDUM
 
         def _validate(cand):
             confirmed, rejected = [], []
+            if not self._claim_llm_step():
+                cand["rejection_reason"] = "Skipped: run token/step budget reached"
+                rejected.append(cand)
+                return confirmed, rejected
+            ag_key = f"vvs:{cand.get('id') or cand.get('title')}"
+            self._agent_enter(ag_key, f"VVS validator -> {cand.get('file') or cand.get('title')}")
             try:
                 code_context = ""
                 try:
@@ -1175,25 +1374,30 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 except (ValueError, TypeError):
                     conf_score = 0.0
                 skeptic_reason = ""
-                if deep and verdict == "confirmed":
-                    # Deep: en oberoende skeptiker måste också bekräfta (konsensus av två validerare).
-                    s_resp, s_tok = _llm_chat(prompt, system_prompt=skeptic_prompt,
-                                              model="auto/best-reasoning", timeout=self.llm_timeout)
-                    self._add_tokens(s_tok)
-                    s_parsed = self._extract_json(s_resp)
-                    s_verdict = str(s_parsed.get("verdict", "")).lower() if isinstance(s_parsed, dict) else ""
-                    try:
-                        s_conf = float(s_parsed.get("calculated_confidence", 0)) if isinstance(s_parsed, dict) else 0.0
-                        if not math.isfinite(s_conf):
-                            s_conf = 0.0
-                    except (ValueError, TypeError):
-                        s_conf = 0.0
-                    conf_score = min(conf_score, s_conf)
-                    if s_verdict != "confirmed":
+                if use_skeptic and verdict == "confirmed":
+                    if not self._claim_llm_step():
                         verdict = "rejected"
-                        skeptic_reason = "Skeptic validator rejected: " + str(
-                            (s_parsed or {}).get("reasoning", "no viable exploit") if isinstance(s_parsed, dict)
-                            else "unparseable answer")[:300]
+                        skeptic_reason = "Skipped skeptic validation: run token/step budget reached"
+                    else:
+                        self._agent_enter(ag_key, f"skeptic validator -> {cand.get('file') or cand.get('title')}")
+                        # Skeptiker måste också bekräfta (konsensus av två validerare).
+                        s_resp, s_tok = _llm_chat(prompt, system_prompt=skeptic_prompt,
+                                                  model="auto/best-reasoning", timeout=self.llm_timeout)
+                        self._add_tokens(s_tok)
+                        s_parsed = self._extract_json(s_resp)
+                        s_verdict = str(s_parsed.get("verdict", "")).lower() if isinstance(s_parsed, dict) else ""
+                        try:
+                            s_conf = float(s_parsed.get("calculated_confidence", 0)) if isinstance(s_parsed, dict) else 0.0
+                            if not math.isfinite(s_conf):
+                                s_conf = 0.0
+                        except (ValueError, TypeError):
+                            s_conf = 0.0
+                        conf_score = min(conf_score, s_conf)
+                        if s_verdict != "confirmed":
+                            verdict = "rejected"
+                            skeptic_reason = "Skeptic validator rejected: " + str(
+                                (s_parsed or {}).get("reasoning", "no viable exploit") if isinstance(s_parsed, dict)
+                                else "unparseable answer")[:300]
 
                 from ..codex.issue_text import normalize_severity
                 cand["severity"] = normalize_severity(cand.get("severity"), default="medium")
@@ -1206,6 +1410,10 @@ class VulnerabilityHarnessRunner(threading.Thread):
 
                 # Beräkna officiell CVSS v3.1 score och vektor deterministiskt
                 from .cvss_v31 import base_score, normalize_cwe
+                from .validation_gate import (
+                    check_never_submit, cwe_matches_finding,
+                    evaluate_7question_gate, reconcile_cvss_with_poc,
+                )
                 suggested_vec = parsed.get("cvss_vector") if isinstance(parsed, dict) else None
                 cvss_info = base_score(suggested_vec or "")
                 if not cvss_info:
@@ -1213,20 +1421,28 @@ class VulnerabilityHarnessRunner(threading.Thread):
                     fallback_vec = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N" if cand.get("severity") in ("high", "critical") else "CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:L/A:N"
                     cvss_info = base_score(fallback_vec) or {"vector": fallback_vec, "score": 7.5, "severity": "high"}
 
-                cand["cvss"] = cvss_info
                 if cand.get("cwe"):
                     norm = normalize_cwe(cand.get("cwe"))
                     if norm:
-                        cand["cwe"] = f"{norm['id']} ({norm['name']})" if norm.get("name") else norm["id"]
+                        if cwe_matches_finding(norm["id"], cand):
+                            cand["cwe"] = f"{norm['id']} ({norm['name']})" if norm.get("name") else norm["id"]
+                        else:
+                            cand["cwe"] = ""
 
-                # Never-Submit Filter & 7-Question Validation Gate (Issue #91)
-                from .validation_gate import check_never_submit, evaluate_7question_gate
+                cvss_info, pr_reject_reason = reconcile_cvss_with_poc(cand, cvss_info, code_context=code_context)
+                cand["cvss"] = cvss_info
+                if cvss_info and cvss_info.get("severity") and cvss_info["severity"] != "none":
+                    cand["severity"] = cvss_info["severity"]
+
+                # Never-Submit Filter & 7-Question Validation Gate (Issue #91, #329, #330)
                 # Kedjeberoende fynd avgörs efter kedjebygget (Issue #157).
-                is_ns, ns_reason = check_never_submit(cand, defer_chainable=True)
-                if is_ns:
+                is_ns, ns_reason = check_never_submit(cand, defer_chainable=True, code_context=code_context)
+                if is_ns or pr_reject_reason:
                     verdict = "rejected"
                     conf_score = min(conf_score, 0.25)
-                    cand["rejection_reason"] = f"Never-Submit Rule Triggered: {ns_reason}"
+                    cand["rejection_reason"] = (
+                        f"Never-Submit Rule Triggered: {ns_reason}" if is_ns else f"Precondition/PoC Mismatch: {pr_reject_reason}"
+                    )
                     if isinstance(parsed, dict):
                         parsed["verdict"] = "rejected"
                         parsed["reasoning"] = cand["rejection_reason"]
@@ -1252,27 +1468,35 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 cand["vvs_validation"]["calculated_confidence"] = conf_score
                 if verdict == "confirmed" and conf_score >= self.min_confidence:
                     confirmed.append(cand)
-                    self._log(f"✅ VVS CONFIRMED ({conf_score*100:.0f}% conf, CVSS {cvss_info['score']}): {cand.get('title')} ({cand.get('file')})")
+                    self._log(
+                        f"✅ VVS CONFIRMED ({conf_score*100:.0f}% conf, CVSS {cvss_info['score']}): {cand.get('title')} ({cand.get('file')})",
+                        role="VVS validator",
+                    )
                 else:
                     reason = cand.get("rejection_reason") or (parsed.get("reasoning", "False positive during validation") if isinstance(parsed, dict) else "Rejected")
                     cand["rejection_reason"] = reason
                     rejected.append(cand)
-                    self._log(f"❌ VVS REJECTED (False Positive / {conf_score*100:.0f}%): {cand.get('title')} — {reason[:75]}...")
+                    self._log(
+                        f"❌ VVS REJECTED (False Positive / {conf_score*100:.0f}%): {cand.get('title')} — {reason[:75]}...",
+                        role="skeptic validator" if skeptic_reason else "VVS validator",
+                    )
             except Exception as e:
-                self._log(f"Candidate validation failed: {e}")
+                self._log(f"Candidate validation failed: {e}", role="VVS validator")
                 if not isinstance(cand, dict):
                     cand = {"candidate": str(cand)}
                 cand["rejection_reason"] = "Internal validation error"
                 rejected.append(cand)
+            finally:
+                self._agent_exit(ag_key)
 
             return confirmed, rejected
 
         # Validerarna arbetar parallellt; resultatet behåller kandidaternas ordning.
         from concurrent.futures import ThreadPoolExecutor
-        workers = max(1, min(agent_parallelism(), len(candidates) or 1))
+        workers = _harness_parallel_workers(len(candidates) or 1)
         if workers > 1:
             self._log(f"VVS: {workers} validator agents in parallel"
-                      + (" (deep: a skeptic must agree)" if deep else "") + ".")
+                      + (" (skeptic consensus active)" if use_skeptic else "") + ".", force_sync=True)
         with ThreadPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(_validate, candidates))
         for ok, bad in results:
@@ -1362,9 +1586,11 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 cvss_data = c.get("cvss") or {}
                 cvss_str = f"{cvss_data.get('score', 7.5)} ({cvss_data.get('vector', 'N/A')})"
                 sev_up = str(c.get("severity") or "high").upper()
+                found_by_str = ", ".join(map(str, c.get("found_by") or [])) or "VDH hunter"
                 lines.extend([
                     f"### {c.get('title')} [{sev_up}]",
                     f"- **Location**: `{c.get('file')}:{c.get('line', 1)}` ({c.get('cwe', 'CWE')})",
+                    f"- **Found By**: {found_by_str}",
                     f"- **CVSS v3.1 Score**: `{cvss_str}`",
                     f"- **Confidence Score (AWS Formula)**: `{conf_pct:.0f}%`",
                     f"- **Taint Flow (Source -> Sink)**: `{s2s}`",
@@ -1642,11 +1868,13 @@ class VulnerabilityHarnessRunner(threading.Thread):
                 s2s = c.get("source_to_sink", "N/A")
                 cvss_data = c.get("cvss") or {}
                 sev = normalize_severity(c.get("severity"), default="high")
+                found_by_str = ", ".join(map(str, c.get("found_by") or [])) or "VDH hunter"
                 raw_desc = (
                     f"### Cloudflare Vulnerability Harness Finding\n\n"
                     f"- **Severity**: {sev.upper()} (CVSS v3.1: `{cvss_data.get('score', 'N/A')}`)\n"
                     f"- **CVSS Vector**: `{cvss_data.get('vector', 'N/A')}`\n"
                     f"- **Location**: `{c.get('file')}` (Line: {c.get('line', 1)})\n"
+                    f"- **Found By**: {found_by_str}\n"
                     f"- **Classification**: {c.get('cwe', 'Security')}\n"
                     f"- **Calculated Confidence (AWS Steering Formula)**: `{conf_pct:.0f}%`\n"
                     f"- **Taint Flow (Source to Sink)**: `{s2s}`\n"
@@ -1672,7 +1900,8 @@ class VulnerabilityHarnessRunner(threading.Thread):
 def start_vulnerability_harness(project, profile="standard", target_dir=None, create_issues=False,
                                 use_skills=True, extra_skills=None, send_email=False, email_to="",
                                 provider="github", return_runner=False,
-                                min_confidence=0.60, strict_gate=False, llm_timeout=180, branch=""):
+                                min_confidence=0.60, strict_gate=False, llm_timeout=180, branch="",
+                                use_skeptic=None, max_tokens=0, max_steps=0):
     init_harness_db()
     run_id = "vh-" + uuid.uuid4().hex[:8]
     from .skills import load_catalog
@@ -1700,6 +1929,9 @@ def start_vulnerability_harness(project, profile="standard", target_dir=None, cr
         strict_gate=strict_gate,
         llm_timeout=llm_timeout,
         branch=branch,
+        use_skeptic=use_skeptic,
+        max_tokens=max_tokens,
+        max_steps=max_steps,
     )
     with _runner_lock:
         _active_runners[run_id] = runner

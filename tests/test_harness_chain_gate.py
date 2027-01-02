@@ -144,5 +144,294 @@ class GateTests(unittest.TestCase):
         self.assertFalse(evaluate_7question_gate(cand)[0])
 
 
+class PlaceholderSecretAndCiGateTests(unittest.TestCase):
+    """TDD-tester för #329 (platshållare i dokumentation/kod) och #330 (CI-hemligheter, fel CWE-89, PR:N)."""
+
+    def test_placeholder_secrets_are_rejected_for_cwe_798_including_swedish_and_prefixed(self):
+        from studio.harness.validation_gate import is_placeholder_secret
+
+        placeholders = [
+            "YOUR_API_KEY",
+            "Bearer YOUR_PERSONAL_API_KEY",
+            "DIN_NYCKEL",
+            "<token>",
+            "xxxx",
+            "changeme",
+            "$API_KEY",
+            "${{ secrets.OPENAI_API_KEY }}",
+            "sk_YOUR_KEY",
+        ]
+        for ph in placeholders:
+            with self.subTest(placeholder=ph):
+                self.assertTrue(is_placeholder_secret(ph), f"Expected placeholder: {ph!r}")
+                cand = {
+                    "title": "[SEC-1] Hardcoded API Key in cURL Command",
+                    "cwe": "CWE-798",
+                    "file": "docs/api.html",
+                    "line": 12,
+                    "problem": f"The API key '{ph}' is hardcoded in the page.",
+                    "poc": f"curl -H 'Authorization: {ph}' https://api.example.com/v1/chat",
+                }
+                src = f'12: curl -H "Authorization: {ph}" https://api.example.com/v1/chat'
+                is_ns, _ = check_never_submit(cand, code_context=src)
+                gate_ok, _, _ = evaluate_7question_gate(cand, code_context=src)
+                self.assertTrue(is_ns or not gate_ok, f"Placeholder {ph!r} should not pass validation")
+
+    def test_placeholder_on_source_line_rejected_even_if_model_invents_poc_value(self):
+        cand = {
+            "title": "Hardcoded API key in config.py",
+            "cwe": "CWE-798",
+            "file": "config.py",
+            "line": 4,
+            "problem": "API key is hardcoded in source file.",
+            "poc": "curl -H 'Authorization: Bearer real_looking_payload' http://localhost:8080",
+        }
+        code_ctx = '3: # Exempelkonfiguration\n4: API_KEY = "DIN_NYCKEL"\n5: TIMEOUT = 10'
+        is_ns, _ = check_never_submit(cand, code_context=code_ctx)
+        self.assertTrue(is_ns)
+
+    @patch("studio.harness.engine._llm_chat")
+    def test_real_random_secret_passes_placeholder_filter(self, mock_chat):
+        from studio.harness.validation_gate import is_placeholder_secret
+        import tempfile
+        import os
+
+        # Bygg slumplikt nyckelvärde dynamiskt så gitleaks aldrig flaggar testfilen
+        real_key = "sk_" + "".join(["a9F3", "kL2m", "Q8vR", "5tX1", "zN7p", "W4cJ", "6yB0", "hD8q"])
+        self.assertFalse(is_placeholder_secret(real_key))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "settings.py"), "w", encoding="utf-8") as fh:
+                fh.write(f'OPENAI_KEY = "{real_key}"\n')
+            mock_chat.return_value = (
+                '{"verdict":"confirmed","taint_confirms_flow":0.9,"no_sanitization_found":1.0,'
+                '"direct_entrypoint":0.9,"exploitation_feasibility":0.9,"calculated_confidence":0.92,'
+                '"cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N",'
+                '"poc":"Extract key from settings.py line 1 and authenticate against API"}',
+                10,
+            )
+            runner = VulnerabilityHarnessRunner(run_id="t-real-sec", project="local", use_skills=False)
+            cands = [{
+                "id": "CAND-1",
+                "title": "[SEC-1] Hardcoded production API key in settings.py",
+                "cwe": "CWE-798",
+                "severity": "high",
+                "file": "settings.py",
+                "line": 1,
+                "problem": f"Live API key '{real_key}' is committed directly in settings.py.",
+                "poc": "Read OPENAI_KEY from settings.py",
+            }]
+            confirmed, rejected = runner._execute_vvs_validation(tmp, cands)
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(rejected, [])
+
+    def test_mismatched_cwe_89_without_database_does_not_bypass_never_submit(self):
+        cand = {
+            "title": "Missing HSTS header on web server",
+            "cwe": "CWE-89",
+            "problem": "Strict-Transport-Security header is omitted from HTTP responses.",
+            "source_to_sink": "HTTP response headers",
+            "poc": "None",
+        }
+        is_ns, _ = check_never_submit(cand)
+        self.assertTrue(is_ns)
+
+    @patch("studio.harness.engine._llm_chat")
+    def test_safe_workflow_dispatch_ci_secrets_with_wrong_cwe_89_and_pr_n_is_rejected(self, mock_chat):
+        import tempfile
+        import os
+
+        workflow_yaml = (
+            "name: Manual Release Audit\n"
+            "on:\n"
+            "  workflow_dispatch:\n"
+            "permissions:\n"
+            "  contents: read\n"
+            "jobs:\n"
+            "  audit:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "      - name: Run provider check\n"
+            "        env:\n"
+            "          PROVIDER_API_KEY: ${{ secrets.PROVIDER_API_KEY }}\n"
+            "        run: python3 scripts/check.py\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(wf_dir, exist_ok=True)
+            with open(os.path.join(wf_dir, "audit.yml"), "w", encoding="utf-8") as fh:
+                fh.write(workflow_yaml)
+
+            mock_chat.return_value = (
+                '{"verdict":"confirmed","taint_confirms_flow":0.9,"no_sanitization_found":0.9,'
+                '"direct_entrypoint":0.8,"exploitation_feasibility":0.9,"calculated_confidence":0.88,'
+                '"cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",'
+                '"poc":"curl -X POST -H \\"Authorization: Bearer <GITHUB_WRITE_TOKEN>\\" '
+                'https://api.github.com/repos/o/r/actions/workflows/audit.yml/dispatches -d \'{\\"ref\\":\\"main\\"}\'"}',
+                10,
+            )
+            runner = VulnerabilityHarnessRunner(run_id="t-ci-safe", project="local", use_skills=False)
+            cands = [{
+                "id": "CAND-1",
+                "title": "[SEC-1] Insufficient Credential Hygiene in GitHub Actions workflow",
+                "cwe": "CWE-89",
+                "severity": "critical",
+                "file": ".github/workflows/audit.yml",
+                "line": 14,
+                "problem": "Workflow injects ${{ secrets.PROVIDER_API_KEY }} into step environment variables.",
+                "source_to_sink": "secrets.PROVIDER_API_KEY -> env.PROVIDER_API_KEY",
+                "attack_vector": "Trigger workflow_dispatch via GitHub API.",
+                "poc": 'curl -X POST -H "Authorization: Bearer <GITHUB_WRITE_TOKEN>" https://api.github.com/repos/o/r/actions/workflows/audit.yml/dispatches',
+            }]
+            confirmed, rejected = runner._execute_vvs_validation(tmp, cands)
+        self.assertEqual(confirmed, [])
+        self.assertEqual(len(rejected), 1)
+
+    @patch("studio.harness.engine._llm_chat")
+    def test_dangerous_pull_request_target_checkout_still_confirmed(self, mock_chat):
+        import tempfile
+        import os
+
+        vuln_yaml = (
+            "name: PR Check\n"
+            "on:\n"
+            "  pull_request_target:\n"
+            "jobs:\n"
+            "  test:\n"
+            "    runs-on: ubuntu-latest\n"
+            "    steps:\n"
+            "      - uses: actions/checkout@v4\n"
+            "        with:\n"
+            "          ref: ${{ github.event.pull_request.head.sha }}\n"
+            "      - env:\n"
+            "          DEPLOY_TOKEN: ${{ secrets.DEPLOY_TOKEN }}\n"
+            "        run: ./run_tests.sh\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(wf_dir, exist_ok=True)
+            with open(os.path.join(wf_dir, "pr.yml"), "w", encoding="utf-8") as fh:
+                fh.write(vuln_yaml)
+
+            mock_chat.return_value = (
+                '{"verdict":"confirmed","taint_confirms_flow":0.95,"no_sanitization_found":1.0,'
+                '"direct_entrypoint":0.95,"exploitation_feasibility":0.95,"calculated_confidence":0.96,'
+                '"cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:N",'
+                '"poc":"Open a fork PR modifying run_tests.sh to exfiltrate DEPLOY_TOKEN"}',
+                10,
+            )
+            runner = VulnerabilityHarnessRunner(run_id="t-ci-vuln", project="local", use_skills=False)
+            cands = [{
+                "id": "CAND-1",
+                "title": "[SEC-1] Untrusted PR checkout under pull_request_target exposes secrets",
+                "cwe": "CWE-78",
+                "severity": "critical",
+                "file": ".github/workflows/pr.yml",
+                "line": 10,
+                "problem": "pull_request_target checks out untrusted fork head SHA and executes ./run_tests.sh with DEPLOY_TOKEN in env.",
+                "source_to_sink": "github.event.pull_request.head.sha -> actions/checkout -> ./run_tests.sh",
+                "poc": "Open fork PR modifying run_tests.sh",
+            }]
+            confirmed, rejected = runner._execute_vvs_validation(tmp, cands)
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(rejected, [])
+
+    @patch("studio.harness.engine._llm_chat")
+    def test_pr_n_vector_with_authenticated_token_poc_is_downgraded(self, mock_chat):
+        mock_chat.return_value = (
+            '{"verdict":"confirmed","taint_confirms_flow":0.9,"no_sanitization_found":0.9,'
+            '"direct_entrypoint":0.8,"exploitation_feasibility":0.9,"calculated_confidence":0.88,'
+            '"cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",'
+            '"poc":"curl -H \\"Authorization: Bearer <ADMIN_SESSION_TOKEN>\\" \'http://localhost:8080/api/admin/export?table=users;DROP+TABLE+x\'"}',
+            10,
+        )
+        runner = VulnerabilityHarnessRunner(run_id="t-pr-down", project="local", use_skills=False)
+        cands = [{
+            "id": "CAND-1",
+            "title": "[SEC-1] SQL injection in admin export endpoint",
+            "cwe": "CWE-89",
+            "severity": "high",
+            "file": "admin.py",
+            "line": 20,
+            "problem": "Authenticated admin endpoint concatenates table parameter into SQL query.",
+            "source_to_sink": "request.args['table'] -> cursor.execute",
+            "attack_vector": "Requires authenticated admin token.",
+        }]
+        confirmed, _ = runner._execute_vvs_validation(".", cands)
+        self.assertEqual(len(confirmed), 1)
+        self.assertNotIn("/PR:N/", confirmed[0]["cvss"]["vector"])
+        self.assertLess(confirmed[0]["cvss"]["score"], 9.8)
+
+    def test_ci_yaml_check_has_no_redos_on_long_indented_run_block(self):
+        import time
+        long_yaml = "on: workflow_dispatch\njobs:\n  j:\n    steps:\n      - env:\n          K: ${{ secrets.K }}\n        run: |\n"
+        long_yaml += "".join(f"          echo step_{i}\n" for i in range(250))
+        cand = {
+            "title": "Insufficient Credential Hygiene in workflow",
+            "file": ".github/workflows/long.yml",
+            "problem": "Uses ${{ secrets.K }} in env:",
+            "poc": "None",
+        }
+        t0 = time.monotonic()
+        is_ns, _ = check_never_submit(cand, code_context=long_yaml)
+        elapsed = time.monotonic() - t0
+        self.assertTrue(is_ns)
+        self.assertLess(elapsed, 0.05, f"CI check took too long ({elapsed:.3f}s)")
+
+    def test_getenv_with_real_hardcoded_fallback_is_not_treated_as_placeholder(self):
+        real_fb = "prodSecret_" + "".join(["9x7Q", "mP4v", "L8nK", "2wR5", "tY1z", "B6cF"])
+        src = f'10: JWT_SECRET = os.getenv("JWT_SECRET", "{real_fb}")'
+        cand = {
+            "title": "Hardcoded fallback secret in config.py",
+            "cwe": "CWE-798",
+            "file": "config.py",
+            "line": 10,
+            "problem": "os.getenv has a live production fallback secret.",
+            "poc": "Omit JWT_SECRET env var or read source.",
+        }
+        self.assertFalse(check_never_submit(cand, code_context=src)[0])
+
+    @patch("studio.harness.engine._llm_chat")
+    def test_workflow_dispatch_with_inputs_command_injection_is_kept_and_pr_downgraded(self, mock_chat):
+        import os
+        import tempfile
+
+        vuln_wf = (
+            "on:\n  workflow_dispatch:\n    inputs:\n      tag:\n        required: true\n"
+            "jobs:\n  rel:\n    runs-on: ubuntu-latest\n    steps:\n"
+            "      - env:\n          TOK: ${{ secrets.TOK }}\n"
+            "        run: |\n          echo deploying\n          ./deploy.sh ${{ inputs.tag }}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            wf_dir = os.path.join(tmp, ".github", "workflows")
+            os.makedirs(wf_dir, exist_ok=True)
+            with open(os.path.join(wf_dir, "rel.yml"), "w", encoding="utf-8") as fh:
+                fh.write(vuln_wf)
+            mock_chat.return_value = (
+                '{"verdict":"confirmed","taint_confirms_flow":0.95,"no_sanitization_found":1.0,'
+                '"direct_entrypoint":0.8,"exploitation_feasibility":0.9,"calculated_confidence":0.92,'
+                '"cvss_vector":"CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",'
+                '"poc":"curl -X POST -H \\"Authorization: Bearer <WRITE_TOKEN>\\" '
+                'https://api.github.com/repos/o/r/actions/workflows/rel.yml/dispatches -d \'{\\"inputs\\":{\\"tag\\":\\"x;id\\"}}\'"}',
+                10,
+            )
+            runner = VulnerabilityHarnessRunner(run_id="t-wf-inj", project="local", use_skills=False)
+            cands = [{
+                "id": "CAND-1",
+                "title": "[SEC-1] Command injection via workflow_dispatch inputs.tag",
+                "cwe": "CWE-78",
+                "severity": "high",
+                "file": ".github/workflows/rel.yml",
+                "line": 12,
+                "problem": "Untrusted ${{ inputs.tag }} interpolated directly in run: shell script.",
+                "source_to_sink": "inputs.tag -> run: ./deploy.sh ${{ inputs.tag }}",
+            }]
+            confirmed, rejected = runner._execute_vvs_validation(tmp, cands)
+        self.assertEqual(len(confirmed), 1)
+        self.assertEqual(rejected, [])
+        self.assertIn("/PR:H/", confirmed[0]["cvss"]["vector"])
+
+
 if __name__ == "__main__":
     unittest.main()

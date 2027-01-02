@@ -143,6 +143,26 @@ Granskningen klar.
         self.assertEqual(findings[1]["title"], "[PONYTAIL-01] Ta bort oanvänd helper i utils.py")
         self.assertIn("ponytail", findings[1]["labels"])
 
+    def test_extract_findings_json_rejects_empty_or_template_only_descriptions(self):
+        from studio.codex.gitlab import extract_findings_from_text
+        raw = json.dumps([
+            {"title": "[SEC-1] Empty body"},
+            {"title": "[PONYTAIL-1] Only headers", "description": "**Title:** X\n**Description:**\n### Problem"},
+            {"title": "[PONYTAIL-2] Simplify parser in studio/parser.py",
+             "description": "File: studio/parser.py line 14 duplicates stdlib shlex.split and can be simplified."},
+        ])
+        findings = extract_findings_from_text(raw)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["title"], "[PONYTAIL-2] Simplify parser in studio/parser.py")
+        self.assertEqual(findings[0]["labels"], "refactor,ponytail,P2")
+
+    def test_default_labels_for_sec_title_containing_delete_or_refactor_word(self):
+        from studio.codex.gitlab import default_labels_for_title
+        self.assertEqual(
+            default_labels_for_title("[SEC-1] DELETE: unauthenticated account deletion endpoint"),
+            "security,P2",
+        )
+
     def test_gitlab_fetch_repo_refuses_clone_of_another_repo(self):
         # Issue #135: en katalog vars origin är ett annat repo pekas inte om.
         import unittest.mock

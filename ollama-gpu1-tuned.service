@@ -46,7 +46,8 @@ Environment=OLLAMA_FLASH_ATTENTION=1
 Environment=OLLAMA_KV_CACHE_TYPE=q8_0
 # Tillåt endast 1 aktiv modell åt gången så den aldrig spills ut i system-RAM
 Environment=OLLAMA_MAX_LOADED_MODELS=1
-# Dedikera minnesbuffertarna till 1 parallell sekvens för maximalt VRAM-utrymme
+# Dedikera minnesbuffertarna till 1 parallell sekvens för maximalt VRAM-utrymme.
+# Med q8_0 KV-cache kan OLLAMA_NUM_PARALLEL=2 rymmas på mindre modeller vid parallell granskning.
 Environment=OLLAMA_NUM_PARALLEL=1
 # Håll modellen laddad i VRAM i 30 minuter efter anrop (eliminerar omladdningstid)
 Environment=OLLAMA_KEEP_ALIVE=30m

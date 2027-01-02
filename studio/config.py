@@ -743,9 +743,29 @@ def project_target_set(project, prod_server="", prod_token=None, sec_mode=None, 
             conn.close()
 
 
-def agent_parallelism():
-    """Antal agenter som körs samtidigt, 1–8. Lokala modeller köar parallella anrop,
-    så standardvärdet är måttligt; höj det för snabba eller molnbaserade backends."""
+def agent_parallelism(backend_kind=None, num_backends=1):
+    """Antal agenter som körs samtidigt, 1–8.
+
+    Har användaren satt ett uttryckligt värde i inställnings-DB:n eller
+    OLLAMA_STUDIO_AGENTS används det. Annars väljs ett rimligt standardvärde
+    per backendtyp när `backend_kind` anges (Issue #209):
+      - lokal Ollama (OLLAMA_NUM_PARALLEL=1 som standard): 1 per konfigurerad instans (max 4)
+      - llama-server: 2 per instans (max 4)
+      - moln / OmniRoute / Antigravity: 4
+    Utan `backend_kind` returneras standardvärdet 4."""
+    if backend_kind is not None:
+        db = _settings_db
+        explicit = bool(str(db.get("agent_parallelism") or "").strip()) \
+            or bool((os.environ.get("OLLAMA_STUDIO_AGENTS") or "").strip())
+        if not explicit:
+            kind = str(backend_kind).lower()
+            n_back = max(1, int(num_backends or 1))
+            if kind in ("cloud", "omniroute", "antigravity"):
+                return 4
+            if kind == "llama_server":
+                return min(4, max(2, n_back * 2))
+            if kind == "ollama":
+                return min(4, n_back)
     try:
         return max(1, min(8, int(str(setting_str("agent_parallelism") or "4").strip())))
     except ValueError:

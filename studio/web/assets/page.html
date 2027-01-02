@@ -532,7 +532,7 @@
               </div>
               <div>
                 <label style="font-size:12px;color:var(--fg-muted);display:block;margin-bottom:4px">Audit Profile (Breadth &amp; Depth)</label>
-                <select id="harnessProfileSelect" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg-sunken);color:var(--fg);font-size:13px">
+                <select id="harnessProfileSelect" onchange="onHarnessProfileChange()" style="width:100%;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--bg-sunken);color:var(--fg);font-size:13px">
                   <option value="quick">Quick (Fast pass — bounded surface, 1 hunting wave)</option>
                   <option value="standard" selected>Standard (Full VDH &amp; Adversarial VVS)</option>
                   <option value="deep">Deep (High stakes — in-depth recon &amp; double verification)</option>
@@ -577,7 +577,16 @@
                     <input type="checkbox" id="harnessStrictGate">
                     <span>Strict 7-question gate</span>
                   </label>
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg);cursor:pointer" title="Independent second validator that tries to disprove confirmed candidates (default on in Deep)">
+                    <input type="checkbox" id="harnessUseSkeptic" onchange="updateHarnessEstimate()">
+                    <span>Skeptic validator</span>
+                  </label>
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;color:var(--fg)" title="0 = unlimited; stops further LLM calls cleanly when reached">
+                    <span>Token cap:</span>
+                    <input type="number" id="harnessMaxTokens" value="0" min="0" step="10000" style="width:88px;padding:4px 6px;border-radius:6px;border:1px solid var(--border);background:var(--bg);color:var(--fg);font-size:12.5px">
+                  </label>
                 </div>
+                <div id="harnessEstimateHint" style="margin:4px 0 0;color:var(--fg-muted);font-size:11.5px;line-height:1.4"></div>
                 <p style="margin:2px 0 0;color:var(--fg-muted);font-size:11.5px;line-height:1.4">
                   <b>Min confidence (%):</b> 60% = balanserad standard (lägre ger fler fynd, högre bara mycket säkra). <b>Strict 7-question gate:</b> Hårdavvisar fynd i hjälpmoduler utan direkt publik route (Q1) eller utan färdig curl-PoC (Q7).
                 </p>
@@ -626,6 +635,17 @@
                 <div style="font-size:11px;color:var(--fg-muted)">REJECTED FALSE POSITIVES</div>
                 <div id="harnessLiveRejCount" style="font-size:20px;font-weight:700;color:var(--fg-subtle)">0</div>
               </div>
+            </div>
+
+            <!-- Active Agents & Confirmed Findings (Issue #209) -->
+            <div id="harnessActiveAgentsWrap" style="display:none;margin-bottom:14px;background:var(--bg-sunken);padding:10px;border-radius:8px;font-size:12px">
+              <div style="font-weight:600;margin-bottom:4px">Active Agents <span id="harnessActiveAgentsCount" style="color:var(--accent)"></span></div>
+              <div id="harnessActiveAgentsList" style="display:flex;flex-wrap:wrap;gap:6px"></div>
+            </div>
+
+            <div id="harnessConfirmedFindingsWrap" style="display:none;margin-bottom:14px">
+              <div style="font-size:12px;font-weight:600;margin-bottom:6px">Confirmed Findings &amp; Agent Consensus</div>
+              <div id="harnessConfirmedFindingsList" style="display:flex;flex-direction:column;gap:8px"></div>
             </div>
 
             <!-- Applied SecuritySkills -->

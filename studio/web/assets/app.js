@@ -5930,6 +5930,34 @@ async function populateHarnessProjects() {
   const hint = document.getElementById('harnessRepoHint');
   if (hint) hint.textContent = notes.join(' · ');
   if (currentVal) sel.value = currentVal;
+  updateHarnessEstimate();
+}
+
+function onHarnessProfileChange() {
+  const prof = (document.getElementById('harnessProfileSelect') || {}).value || 'standard';
+  const skepChk = document.getElementById('harnessUseSkeptic');
+  if (skepChk) skepChk.checked = (prof === 'deep');
+  updateHarnessEstimate();
+}
+
+async function updateHarnessEstimate() {
+  const el = document.getElementById('harnessEstimateHint');
+  if (!el) return;
+  const prof = (document.getElementById('harnessProfileSelect') || {}).value || 'standard';
+  const skepChk = document.getElementById('harnessUseSkeptic');
+  const skepParam = skepChk ? `&use_skeptic=${skepChk.checked ? '1' : '0'}` : '';
+  try {
+    const r = await api(`/api/harness/estimate?profile=${encodeURIComponent(prof)}${skepParam}`, {headers: headers(false)});
+    if (!r.ok) return;
+    const d = await r.json();
+    const est = d.estimate;
+    if (!est) return;
+    const loM = Math.max(1, Math.round((est.estimated_seconds_range?.[0] || 30) / 60));
+    const hiM = Math.max(loM, Math.round((est.estimated_seconds_range?.[1] || 90) / 60));
+    const kTok = Math.round((est.estimated_tokens || 0) / 1000);
+    const capNote = (est.workers === 1) ? ' · Local single-GPU Ollama runs 1 agent at a time unless OLLAMA_NUM_PARALLEL is raised.' : ` · ${est.workers} parallel agents.`;
+    el.textContent = `Estimate (${est.profile}): up to ${est.units} files × ${est.hunters_per_unit} hunter(s) ≈ ${est.estimated_calls} LLM calls, ~${kTok}k tokens, ~${loM}–${hiM} min${capNote}`;
+  } catch(e) {}
 }
 
 async function loadHarnessRuns() {
@@ -6076,6 +6104,8 @@ async function startHarnessRun() {
         min_confidence: parseFloat(document.getElementById('harnessMinConfidence')?.value || '60') / 100,
         timeout: parseInt(document.getElementById('harnessTimeout')?.value || '180', 10),
         strict_gate: !!document.getElementById('harnessStrictGate')?.checked,
+        use_skeptic: document.getElementById('harnessUseSkeptic') ? !!document.getElementById('harnessUseSkeptic').checked : undefined,
+        max_tokens: parseInt(document.getElementById('harnessMaxTokens')?.value || '0', 10) || 0,
         skills: extraSkills
       })
     });
@@ -6098,6 +6128,51 @@ async function startHarnessRun() {
   }
 }
 
+function renderHarnessAgentsAndFindings(run) {
+  const agWrap = document.getElementById('harnessActiveAgentsWrap');
+  const agCnt = document.getElementById('harnessActiveAgentsCount');
+  const agList = document.getElementById('harnessActiveAgentsList');
+  const rep = (run && run.report) || {};
+  const active = Array.isArray(rep.active_agents) ? rep.active_agents : [];
+  if (agWrap && agList) {
+    if (run && run.status === 'running' && active.length) {
+      agWrap.style.display = 'block';
+      if (agCnt) agCnt.textContent = `(${active.length} running)`;
+      agList.innerHTML = active.map(a => `<span class="tele-pill">${esc(a)}</span>`).join('');
+    } else {
+      agWrap.style.display = 'none';
+      agList.innerHTML = '';
+    }
+  }
+  const cfWrap = document.getElementById('harnessConfirmedFindingsWrap');
+  const cfList = document.getElementById('harnessConfirmedFindingsList');
+  const confirmed = Array.isArray(rep.confirmed) ? rep.confirmed : [];
+  if (cfWrap && cfList) {
+    if (!confirmed.length) {
+      cfWrap.style.display = 'none';
+      cfList.innerHTML = '';
+      return;
+    }
+    cfWrap.style.display = 'block';
+    cfList.innerHTML = confirmed.map(c => {
+      const agents = (Array.isArray(c.found_by) && c.found_by.length) ? c.found_by : ['VDH hunter'];
+      const cvss = (c.cvss && c.cvss.score != null) ? `CVSS ${c.cvss.score}` : '';
+      const loc = c.file ? `${c.file}${c.line ? ':' + c.line : ''}` : '';
+      return `<div style="background:var(--bg-sunken);border:1px solid var(--border);border-radius:8px;padding:10px;font-size:12px">` +
+        `<div style="font-weight:600;display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">` +
+          `<span>${esc(c.title || 'Confirmed Finding')}</span>` +
+          `<span style="color:var(--accent)">${esc((c.severity || 'high').toUpperCase())}${cvss ? ' · ' + esc(cvss) : ''}</span>` +
+        `</div>` +
+        (loc ? `<div style="color:var(--fg-muted);font-family:var(--font-mono);margin-top:2px">${esc(loc)} ${c.cwe ? '(' + esc(c.cwe) + ')' : ''}</div>` : '') +
+        `<div style="margin-top:6px;display:flex;flex-wrap:wrap;gap:4px;align-items:center">` +
+          `<span style="color:var(--fg-subtle)">Found by:</span> ` +
+          agents.map(a => `<span class="tele-pill">${esc(a)}</span>`).join('') +
+        `</div>` +
+      `</div>`;
+    }).join('');
+  }
+}
+
 function showHarnessLiveCard(runId) {
   const card = document.getElementById('harnessLiveCard');
   if (!card) return;
@@ -6110,6 +6185,7 @@ function showHarnessLiveCard(runId) {
   document.getElementById('harnessLiveRejCount').textContent = '0';
   document.getElementById('harnessLiveLog').textContent = 'Initializing...';
   renderHarnessSkillsUsed(null);
+  renderHarnessAgentsAndFindings(null);
 }
 
 function updateStageIndicators(stage) {
@@ -6172,6 +6248,7 @@ async function pollHarnessRun(runId) {
 
     updateStageIndicators(run.stage);
     renderHarnessSkillsUsed(run);
+    renderHarnessAgentsAndFindings(run);
 
     if (run.log) {
       const logEl = document.getElementById('harnessLiveLog');
@@ -6210,6 +6287,7 @@ async function inspectHarnessRun(runId) {
     document.getElementById('harnessLiveRejCount').textContent = run.rejected_count || 0;
     updateStageIndicators(run.stage);
     renderHarnessSkillsUsed(run);
+    renderHarnessAgentsAndFindings(run);
     if (run.log) {
       const logEl = document.getElementById('harnessLiveLog');
       if (logEl) logEl.textContent = run.log;
