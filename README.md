@@ -223,7 +223,6 @@ environment variables, so no restart is needed. The database can contain tokens 
 | `OLLAMA_STUDIO_GITLAB_BASE` | `main` | Base branch for merge requests. |
 | `OLLAMA_STUDIO_MCP` | `0` | Set to `1` to enable the MCP endpoint (`/mcp`). |
 | `OLLAMA_STUDIO_SEC_TARGET`, `OLLAMA_STUDIO_SEC_TOKEN`, `OLLAMA_STUDIO_SEC_MODE` | —, —, `safe` | Target and mode for authorized security testing. |
-| `OLLAMA_STUDIO_PENTEST_ALLOW_PRIVATE` | `0` | `1` lets the external pentest scan private (RFC 1918, loopback) addresses. Metadata and link-local addresses stay blocked. |
 
 **Harness reports & e-mail**
 
@@ -581,7 +580,7 @@ API:
 
 ```text
 GET  /api/harness/skills                  → skill catalog
-POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills, pentest_authorized, pentest_authorized_by, pentest_targets, pentest_mode, pentest_only, pentest_allow_any}
+POST /api/harness/start                   {project, profile, create_issues, send_email, email_to, use_skills, skills}
 GET  /api/harness/runs | /api/harness/run/<id>
 GET  /api/security/overview               → local security overview snapshot
 ```
